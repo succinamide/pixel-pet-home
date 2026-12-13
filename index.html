@@ -369,9 +369,23 @@
   var quizOpen = false;
   var inventoryKind = null;
   var shopTab = 'food';
+  var shopPage = 0;
   var shopMsg = null;
   var quiz = null;
+  var quizStage = 'difficulty';
+  var quizDifficulty = null;
+  var quizSubjectPicks = [];
   var quizPickAt = 0;
+  var decorateMode = false;
+  var selectedFurniture = null;
+  var decoMsg = null;
+  var nextScratchAt = 25;
+  var lastScratchAt = -99;
+  var lastScoldAt = -99;
+  var nextPoopAt = 26;
+  var nextPeeAt = 30;
+  var wasteDecayTimer = 8;
+  var recentIntake = [];
   var resetArmedUntil = 0;
   var toast = null;
   var awayInfo = null;
@@ -473,7 +487,8 @@
         hunger: clamp(R.startHunger, 0, 100),
         thirst: clamp(R.startThirst, 0, 100),
         mood: clamp(R.startMood, 0, 100),
-        clean: clamp(R.startClean, 0, 100)
+        clean: clamp(R.startClean, 0, 100),
+        health: 90
       },
       created: Date.now(),
       lastSeen: Date.now(),
@@ -481,6 +496,9 @@
       sound: true,
       coins: 20,
       inventory: { dry: 1, water: 1, ball: 1 },
+      furniture: {},
+      waste: [],
+      version: '1.3',
       pet: { x: 180, y: defaultPetY(), facing: 'front' }
     };
   }
@@ -508,6 +526,38 @@
     } else {
       p.inventory = { dry: 1, water: 1, ball: 1 };
     }
+    p.version = '1.3';
+    if (p.furniture && typeof p.furniture === 'object') {
+      var furn = {};
+      for (var fid in p.furniture) {
+        if (!FURNITURE_BY_ID[fid]) continue;
+        var fv = p.furniture[fid];
+        if (!fv || typeof fv !== 'object') continue;
+        furn[fid] = {
+          x: clamp(Number(fv.x) || 180, 24, VW - 24),
+          y: clamp(Number(fv.y) || (VH - 220), roomFloorY() + 20, VH - 160),
+          color: clamp(Math.floor(Number(fv.color) || 0), 0, FURNITURE_BY_ID[fid].colors.length - 1),
+          wear: clamp(Number(fv.wear) || 0, 0, 100),
+          litter: clamp(Math.floor(Number(fv.litter) || 0), 0, 5)
+        };
+      }
+      p.furniture = furn;
+    } else {
+      p.furniture = {};
+    }
+    if (Array.isArray(p.waste)) {
+      p.waste = p.waste.map(function (w) {
+        if (!w || (w.type !== 'poop' && w.type !== 'loose' && w.type !== 'pee')) return null;
+        return {
+          id: String(w.id || ('w' + Date.now() + Math.floor(Math.random() * 1000))),
+          type: w.type,
+          x: clamp(Number(w.x) || 180, 30, VW - 30),
+          y: clamp(Number(w.y) || (VH - 200), roomFloorY() + 30, VH - 160)
+        };
+      }).filter(Boolean).slice(0, 12);
+    } else {
+      p.waste = [];
+    }
     if (p.pet && typeof p.pet === 'object') {
       p.pet = {
         x: clamp(Number(p.pet.x) || 180, 62, 298),
@@ -522,6 +572,8 @@
       var n = Number(p.stats[k]);
       p.stats[k] = isFinite(n) ? clamp(n, 0, 100) : 70;
     });
+    var hp = Number(p.stats.health);
+    p.stats.health = isFinite(hp) ? clamp(hp, 0, 100) : 90;
     p.created = Number(p.created) || Date.now();
     p.lastSeen = Number(p.lastSeen) || Date.now();
     p.totalCare = Math.max(0, Math.floor(Number(p.totalCare) || 0));
@@ -593,7 +645,7 @@
     });
   }
 
-  var shown = { hunger: 0, thirst: 0, mood: 0, clean: 0 };
+  var shown = { hunger: 0, thirst: 0, mood: 0, clean: 0, health: 0 };
 
   /* ------------------------------------------------------------- app state */
   var t = 0;
@@ -622,7 +674,9 @@
   var petState = {
     x: 180, y: 0, tx: 180, ty: 0,
     facing: 'front', pose: 'stand', mode: 'idle',
-    idleT: 4, poseT: 0, walkT: 0
+    idleT: 4, poseT: 0, walkT: 0,
+    scratchTarget: null, scratchT: 0, scratchTick: 0, scratchPending: null,
+    pottyType: null, pottyT: 0, pottyLoose: false, pottyPending: null, pottyBox: null
   };
 
   function roomFloorY() { return VH - 300; }
@@ -631,7 +685,7 @@
     return { minX: 72, maxX: 280, minY: fy + 54, maxY: VH - 158, floorY: fy };
   }
   function defaultPetY() { return VH - 200; }
-  function uiOpen() { return helpOpen || shopOpen || quizOpen || !!inventoryKind; }
+  function uiOpen() { return helpOpen || shopOpen || quizOpen || !!inventoryKind || decorateMode; }
   function petGroundY() { return petState.y || defaultPetY(); }
   function petDisplaySize() {
     var b = petBounds();
@@ -656,6 +710,14 @@
     petState.idleT = rand(2, 5);
     petState.poseT = 0;
     petState.walkT = 0;
+    petState.scratchTarget = null;
+    petState.scratchPending = null;
+    petState.scratchT = 0;
+    petState.scratchTick = 0;
+    petState.pottyType = null;
+    petState.pottyPending = null;
+    petState.pottyBox = null;
+    petState.pottyT = 0;
     petState.x = clamp(petState.x, b.minX, b.maxX);
     petState.y = clamp(petState.y, b.minY, b.maxY);
   }
@@ -668,6 +730,14 @@
   }
   function movePetTo(x, y) {
     var b = petBounds();
+    if (petState.mode === 'scratch' || petState.scratchPending) stopScratch(false);
+    if (petState.mode === 'potty' || petState.pottyPending) {
+      petState.pottyType = null;
+      petState.pottyPending = null;
+      petState.pottyBox = null;
+      petState.pottyT = 0;
+      petState.mode = 'idle';
+    }
     petState.tx = clamp(x, b.minX, b.maxX);
     petState.ty = clamp(y, b.minY, b.maxY);
     petState.mode = 'walk';
@@ -708,8 +778,182 @@
       wanderPet();
     }
   }
+  function startScratch() {
+    if (!profile || !profile.furniture) return false;
+    var list = ownedFurnitureList();
+    if (!list.length) return false;
+    var entry = pick(list);
+    var def = entry.def, f = entry.f;
+    var b = petBounds();
+    var leftX = f.x - (def.w * 0.5 + 12);
+    var rightX = f.x + (def.w * 0.5 + 12);
+    var first = petState.x < f.x ? leftX : rightX;
+    var second = petState.x < f.x ? rightX : leftX;
+    var tx;
+    if (first >= b.minX && first <= b.maxX) tx = first;
+    else if (second >= b.minX && second <= b.maxX) tx = second;
+    else tx = clamp(f.x, b.minX, b.maxX);
+    var ty = clamp(f.y + 12, b.minY, b.maxY);
+    petState.mode = 'walk';
+    petState.pose = 'stand';
+    petState.tx = tx;
+    petState.ty = ty;
+    petState.walkT = 0;
+    petState.scratchPending = def.id;
+    lastScratchAt = t;
+    nextScratchAt = t + rand(38, 60);
+    showBubble(def.name + '看起来很好抓…', 3.2);
+    return true;
+  }
+
+  function beginScratch() {
+    if (!petState.scratchPending || !profile.furniture[petState.scratchPending]) {
+      petState.scratchPending = null;
+      petState.mode = 'idle';
+      petState.idleT = rand(2, 4);
+      return;
+    }
+    petState.scratchTarget = petState.scratchPending;
+    petState.scratchPending = null;
+    petState.mode = 'scratch';
+    petState.scratchT = 0;
+    petState.scratchTick = 0;
+    petState.pose = 'stand';
+    petState.facing = petState.x < profile.furniture[petState.scratchTarget].x ? 'right' : 'left';
+    showBubble('嘶啦…嘶啦…', 3);
+  }
+
+  function stopScratch(punished) {
+    var was = petState.mode === 'scratch' || !!petState.scratchPending;
+    if (!was) return;
+    var f = petState.scratchTarget && profile.furniture ? profile.furniture[petState.scratchTarget] : null;
+    petState.mode = 'idle';
+    petState.scratchPending = null;
+    petState.scratchTarget = null;
+    petState.scratchT = 0;
+    petState.pose = 'sit';
+    petState.idleT = rand(4, 7);
+    if (punished) {
+      profile.stats.mood = clamp(profile.stats.mood - 10, 0, 100);
+      lastScoldAt = t;
+      showBubble('呜…不抓了…', 2.8);
+      var psize = petDisplaySize();
+      addFloater('心情 -10', '#b06068', clamp(petState.x + psize * 0.5, 52, 308), petGroundY() - psize * 0.74);
+      sfx.sad();
+    } else if (f) {
+      showBubble('抓够了…', 2);
+    }
+    saveNow();
+  }
+
+  function updateScratch(dt) {
+    var f = petState.scratchTarget && profile.furniture ? profile.furniture[petState.scratchTarget] : null;
+    if (!f) { stopScratch(false); return; }
+    petState.facing = petState.x < f.x ? 'right' : 'left';
+    petState.scratchT += dt;
+    petState.scratchTick += dt;
+    if (petState.scratchTick >= 0.62) {
+      petState.scratchTick = 0;
+      f.wear = clamp((f.wear || 0) + rand(5, 9), 0, 100);
+      saveNow();
+      if (f.wear >= 100) {
+        showBubble('家具被抓坏了…', 2.8);
+        stopScratch(false);
+        return;
+      }
+    }
+    if (petState.scratchT > 7.5) stopScratch(false);
+  }
+
+  function litterBoxEntry() {
+    if (!profile || profile.species !== 'cat' || !profile.furniture) return null;
+    var f = profile.furniture.litter_box;
+    if (!f || (f.litter || 0) >= 5) return null;
+    return f;
+  }
+
+  function addWaste(type, loose, x, y) {
+    if (!profile) return;
+    var b = petBounds();
+    profile.waste.push({
+      id: 'w' + Date.now() + Math.floor(Math.random() * 1000),
+      type: type === 'poop' && loose ? 'loose' : (type === 'poop' ? 'poop' : 'pee'),
+      x: clamp(x, 30, VW - 30),
+      y: clamp(y, b.floorY + 28, VH - 158)
+    });
+    if (profile.waste.length > 12) profile.waste.splice(0, profile.waste.length - 12);
+  }
+
+  function beginPotty(type, loose, box) {
+    var f = box ? profile.furniture.litter_box : null;
+    petState.mode = 'potty';
+    petState.pottyType = type;
+    petState.pottyLoose = !!loose;
+    petState.pottyPending = null;
+    petState.pottyBox = box && f ? 'litter_box' : null;
+    petState.pottyT = 2.0;
+    petState.pose = 'sit';
+    if (f) petState.facing = petState.x < f.x ? 'right' : 'left';
+    showBubble(box ? '喵…用猫砂盆。' : (type === 'poop' ? '肚子有点胀…' : '想上厕所…'), 2.2);
+  }
+
+  function startPotty(type) {
+    if (!profile || uiOpen()) return false;
+    var hp = profile.stats.health == null ? 90 : profile.stats.health;
+    var loose = type === 'poop' && Math.random() < clamp(0.06 + (100 - hp) * 0.006, 0.06, 0.65);
+    if (type === 'poop') nextPoopAt = t + rand(55, 85);
+    else nextPeeAt = t + rand(40, 65);
+    var box = litterBoxEntry();
+    if (box) {
+      var b = petBounds();
+      var leftX = box.x - 42;
+      var rightX = box.x + 42;
+      var tx = (petState.x < box.x) ? leftX : rightX;
+      if (tx < b.minX || tx > b.maxX) tx = (tx === leftX ? rightX : leftX);
+      petState.tx = clamp(tx, b.minX, b.maxX);
+      petState.ty = clamp(box.y + 12, b.minY, b.maxY);
+      petState.mode = 'walk';
+      petState.pose = 'stand';
+      petState.walkT = 0;
+      petState.pottyPending = { type: type, loose: loose, box: true };
+      showBubble('想上厕所…', 2.2);
+    } else {
+      beginPotty(type, loose, false);
+    }
+    return true;
+  }
+
+  function finishPotty() {
+    if (!profile) return;
+    var type = petState.pottyType;
+    var loose = petState.pottyLoose;
+    var usedBox = !!petState.pottyBox;
+    if (usedBox && profile.furniture.litter_box) {
+      var f = profile.furniture.litter_box;
+      f.litter = clamp((f.litter || 0) + 1, 0, 5);
+    } else {
+      addWaste(type, loose, petState.x + rand(-10, 10), petState.y + rand(2, 10));
+    }
+    if (type === 'poop') profile.stats.hunger = clamp(profile.stats.hunger - 12, 0, 100);
+    else profile.stats.thirst = clamp(profile.stats.thirst - 12, 0, 100);
+    petState.mode = 'idle';
+    petState.pose = 'stand';
+    petState.pottyType = null;
+    petState.pottyLoose = false;
+    petState.pottyBox = null;
+    petState.pottyT = 0;
+    petState.idleT = rand(4, 7);
+    showBubble(usedBox ? '猫砂盆里解决啦。' : (type === 'poop' ? '舒服多了…' : '轻松了…'), 2.5);
+    saveNow();
+  }
+
+  function updatePotty(dt) {
+    petState.pottyT -= dt;
+    if (petState.pottyT <= 0) finishPotty();
+  }
+
   function updatePet(dt) {
-    if (!profile || helpOpen || actionFx) return;
+    if (!profile || uiOpen() || actionFx) return;
     var b = petBounds();
     if (petState.mode === 'walk') {
       var dx = petState.tx - petState.x;
@@ -718,10 +962,17 @@
       if (d < 1.4) {
         petState.x = petState.tx;
         petState.y = petState.ty;
-        petState.mode = 'idle';
-        petState.pose = 'stand';
-        petState.idleT = rand(2.2, 5.5);
-        petState.walkT = 0;
+        if (petState.pottyPending) {
+          var pp = petState.pottyPending;
+          beginPotty(pp.type, pp.loose, pp.box);
+        } else if (petState.scratchPending) {
+          beginScratch();
+        } else {
+          petState.mode = 'idle';
+          petState.pose = 'stand';
+          petState.idleT = rand(2.2, 5.5);
+          petState.walkT = 0;
+        }
       } else {
         var sp = 54;
         petState.x += (dx / d) * sp * dt;
@@ -731,6 +982,10 @@
           petState.facing = dx > 0 ? 'right' : 'left';
         }
       }
+    } else if (petState.mode === 'scratch') {
+      updateScratch(dt);
+    } else if (petState.mode === 'potty') {
+      updatePotty(dt);
     } else if (petState.mode === 'pose') {
       petState.poseT -= dt;
       if (petState.poseT <= 0) {
@@ -740,6 +995,31 @@
       }
     } else {
       petState.idleT -= dt;
+      if (profile.stats.hunger > 80 && t > nextPoopAt) {
+        if (startPotty('poop')) {
+          petState.x = clamp(petState.x, b.minX, b.maxX);
+          petState.y = clamp(petState.y, b.minY, b.maxY);
+          return;
+        }
+      }
+      if (profile.stats.thirst > 80 && t > nextPeeAt) {
+        if (startPotty('pee')) {
+          petState.x = clamp(petState.x, b.minX, b.maxX);
+          petState.y = clamp(petState.y, b.minY, b.maxY);
+          return;
+        }
+      }
+      if (t > nextScratchAt) {
+        nextScratchAt = t + rand(10, 18);
+        var scChance = profile.stats.mood < 55 ? 0.32 : 0.14;
+        if (ownedFurnitureList().length && Math.random() < scChance) {
+          if (startScratch()) {
+            petState.x = clamp(petState.x, b.minX, b.maxX);
+            petState.y = clamp(petState.y, b.minY, b.maxY);
+            return;
+          }
+        }
+      }
       if (petState.idleT <= 0) choosePetIdle();
     }
     petState.x = clamp(petState.x, b.minX, b.maxX);
@@ -784,22 +1064,42 @@
     if (id === 'shop') { openShop(); return; }
     if (shopOpen) {
       if (id === 'closeShop') { shopOpen = false; sfx.tap(); return; }
-      if (id === 'shopTab') { shopTab = a.data; shopMsg = null; sfx.tap(); return; }
+      if (id === 'shopTab') { shopTab = a.data; shopPage = 0; shopMsg = null; sfx.tap(); return; }
+      if (id === 'shopPage') { shopPage += a.data; shopMsg = null; sfx.tap(); return; }
       if (id === 'buy') { buyItem(a.data); return; }
-      if (id === 'shopQuiz') { startQuiz(); return; }
+      if (id === 'buyFurniture') { buyFurniture(a.data); return; }
+      if (id === 'decorateItem') { openDecorate(a.data); return; }
+      if (id === 'shopDecorate') { openDecorate(null); return; }
+      if (id === 'shopQuiz') { openQuizSetup(); return; }
       return;
     }
     if (quizOpen) {
-      if (id === 'quizAnswer') { answerQuiz(a.data); return; }
-      if (id === 'quizAgain') { startQuiz(); return; }
-      if (id === 'quizShop') { quizOpen = false; quiz = null; openShop(); return; }
-      if (id === 'closeQuiz') { quizOpen = false; quiz = null; sfx.tap(); return; }
+      if (id === 'quizDiff') { chooseQuizDifficulty(a.data); return; }
+      if (id === 'quizSubject') { toggleQuizSubject(a.data); return; }
+      if (id === 'quizHighStart') { beginHighQuiz(); return; }
+      if (id === 'quizBackDiff') { quizStage = 'difficulty'; quizDifficulty = null; quizSubjectPicks = []; sfx.tap(); return; }
+      if (id === 'quizBackShop') { closeQuiz(); openShop(); return; }
+      if (id === 'quizOption') { selectQuizOption(a.data); return; }
+      if (id === 'quizSubmit') { submitQuizAnswer(); return; }
+      if (id === 'quizAgain') { quizAgain(); return; }
+      if (id === 'quizChange') { openQuizSetup(); return; }
+      if (id === 'quizShop') { quizToShop(); return; }
+      if (id === 'closeQuiz') { closeQuiz(); return; }
       return;
     }
     if (inventoryKind) {
       if (id === 'invUse') { var itemId = a.data; inventoryKind = null; useItem(itemId); return; }
       if (id === 'invShop') { inventoryKind = null; openShop(); return; }
       if (id === 'closeInventory') { inventoryKind = null; sfx.tap(); return; }
+      return;
+    }
+    if (decorateMode) {
+      if (id === 'decoDone') { exitDecorate(); return; }
+      if (id === 'decoShop') { decorateMode = false; selectedFurniture = null; openShop(); shopTab = 'furniture'; return; }
+      if (id === 'decoFurniture') { selectedFurniture = a.data; decoMsg = null; sfx.tap(); return; }
+      if (id === 'decoColor') { if (selectedFurniture) setFurnitureColor(selectedFurniture, a.data); return; }
+      if (id === 'decoRepair') { if (selectedFurniture) repairFurniture(selectedFurniture); return; }
+      if (id === 'decoFloor') { if (selectedFurniture && p) moveFurnitureTo(selectedFurniture, p.x, p.y); return; }
       return;
     }
     if (helpOpen) {
@@ -825,7 +1125,10 @@
     if (id === 'backBreed') { hideNameInput(); phase = 'breed'; sel.breed = null; sfx.tap(); return; }
     if (id === 'confirm') { confirmAdoption(); return; }
     if (id === 'again') { phase = 'species'; sfx.tap(); return; }
+    if (id === 'cleanWaste') { cleanWaste(a.data); return; }
+    if (id === 'cleanLitter') { cleanLitter(); return; }
     if (id === 'action') { doAction(a.data); return; }
+    if (id === 'stopScratch') { stopScratch(true); return; }
     if (id === 'pet') { petThePet(); return; }
     if (id === 'floor') { if (p) movePetTo(p.x, p.y); return; }
     if (id === 'home') { /* reserved */ return; }
@@ -857,8 +1160,15 @@
       e.preventDefault();
       return;
     }
-    if (quizOpen && k >= '1' && k <= '4') {
-      answerQuiz(Number(k) - 1);
+    if (quizOpen && quizStage === 'questions' && quiz && !quiz.done && k >= '1' && k <= '4') {
+      selectQuizOption(Number(k) - 1);
+      e.preventDefault();
+      return;
+    }
+    if (quizOpen && k === 'enter') {
+      if (quizStage === 'questions' && quiz && !quiz.done && !quiz.answered && quiz.qs[quiz.i].multi) {
+        submitQuizAnswer();
+      }
       e.preventDefault();
       return;
     }
@@ -913,6 +1223,7 @@
     inventoryKind = null;
     shopOpen = true;
     shopTab = 'food';
+    shopPage = 0;
     shopMsg = null;
     sfx.tap();
   }
@@ -930,7 +1241,14 @@
     helpOpen = false;
     shopOpen = false;
     quizOpen = false;
+    quiz = null;
+    quizStage = 'difficulty';
+    quizDifficulty = null;
+    quizSubjectPicks = [];
     inventoryKind = null;
+    decorateMode = false;
+    selectedFurniture = null;
+    decoMsg = null;
     sfx.tap();
   }
 
@@ -944,7 +1262,13 @@
     shopOpen = false;
     quizOpen = false;
     inventoryKind = null;
+    decorateMode = false;
+    selectedFurniture = null;
     quiz = null;
+    recentIntake = [];
+    nextPoopAt = 26;
+    nextPeeAt = 30;
+    wasteDecayTimer = 8;
     resetArmedUntil = 0;
     particles.length = 0;
     floaters.length = 0;
@@ -1004,12 +1328,17 @@
     hideNameInput();
     profile = newProfile(sel.species, sel.breed, chosenName, sel.room);
     resetPetState();
+    recentIntake = [];
+    nextPoopAt = t + 26;
+    nextPeeAt = t + 30;
+    wasteDecayTimer = 8;
     muted = profile.sound === false;
     shown = {
       hunger: profile.stats.hunger,
       thirst: profile.stats.thirst,
       mood: profile.stats.mood,
-      clean: profile.stats.clean
+      clean: profile.stats.clean,
+      health: profile.stats.health
     };
     phase = 'home';
     helpOpen = false;
@@ -1042,6 +1371,10 @@
     { id: 'chew', cat: 'food', name: '磨牙棒', icon: 'chew', price: 5, hunger: 10, mood: 3, clean: 2, pref: ['dog', 'rabbit', 'hamster'], blurb: '边啃边清洁牙齿。' },
     { id: 'jerky', cat: 'food', name: '肉干', icon: 'jerky', price: 6, hunger: 22, mood: 3, pref: ['cat', 'dog'], blurb: '香喷喷的肉干，猫狗最爱。' },
     { id: 'can', cat: 'food', name: '肉罐头', icon: 'can', price: 9, hunger: 30, mood: 6, pref: ['cat', 'dog'], blurb: '高级肉罐头，吃完心情都变好。' },
+    { id: 'catfood', cat: 'food', name: '猫粮', icon: 'catfood', price: 5, hunger: 20, mood: 2, pref: ['cat'], blurb: '猫咪日常吃的小鱼干粮。' },
+    { id: 'dogfood', cat: 'food', name: '狗粮', icon: 'dogfood', price: 5, hunger: 21, mood: 2, pref: ['dog'], blurb: '脆脆的骨头形狗粮。' },
+    { id: 'rabbitfood', cat: 'food', name: '兔粮', icon: 'rabbitfood', price: 4, hunger: 18, mood: 2, pref: ['rabbit'], blurb: '混了胡萝卜粒的兔粮。' },
+    { id: 'hamsterfood', cat: 'food', name: '鼠粮', icon: 'hamsterfood', price: 4, hunger: 16, mood: 2, pref: ['hamster'], blurb: '一小碗谷物和种子。' },
     { id: 'water', cat: 'drink', name: '清水', icon: 'water', price: 1, thirst: 14, pref: [], blurb: '干净清凉的饮用水。' },
     { id: 'milk', cat: 'drink', name: '羊奶', icon: 'milk', price: 4, thirst: 22, mood: 2, pref: ['cat', 'hamster'], blurb: '温热的小瓶羊奶。' },
     { id: 'juice', cat: 'drink', name: '胡萝卜汁', icon: 'juice', price: 4, thirst: 22, mood: 2, pref: ['rabbit', 'hamster'], blurb: '甜甜的胡萝卜汁。' },
@@ -1060,6 +1393,10 @@
     chew: '这个可以慢慢啃好久。',
     jerky: '肉干好香呀！',
     can: '肉罐头！今天是什么好日子！',
+    catfood: '猫粮里有小鱼的味道！',
+    dogfood: '狗粮脆脆的，嚼起来好香！',
+    rabbitfood: '兔粮里有胡萝卜粒～',
+    hamsterfood: '鼠粮里好多小种子！',
     water: '咕嘟咕嘟，好清凉～',
     milk: '羊奶暖暖的。',
     juice: '甜甜的胡萝卜汁！',
@@ -1075,7 +1412,74 @@
     milk: 2.5, juice: 2.5, broth: 2.7,
     chewtoy: 2.8, tunnel: 3.0, plush: 2.9
   };
-  var CAT_LABEL = { food: '食物', drink: '饮水', toy: '玩具' };
+  var FURNITURE = [
+    {
+      id: 'cat_tree', name: '猫爬架', price: 42, w: 60, h: 94,
+      desc: '能爬高，也能磨爪。', tag: '所有宠物',
+      colors: [
+        { name: '奶油', main: '#e6cda8', dark: '#8a6a4a', light: '#f8e8cf' },
+        { name: '雾灰', main: '#c9c7c4', dark: '#74716e', light: '#ecebe8' },
+        { name: '豆粉', main: '#e8b9c2', dark: '#9d6672', light: '#f9e0e5' }
+      ]
+    },
+    {
+      id: 'sofa', name: '小沙发', price: 54, w: 84, h: 58,
+      desc: '软软的双人小沙发。', tag: '所有宠物',
+      colors: [
+        { name: '雾蓝', main: '#a9c9d8', dark: '#587b8c', light: '#dcecf2' },
+        { name: '豆粉', main: '#e7b5be', dark: '#9b5f6b', light: '#f9dde2' },
+        { name: '抹茶', main: '#b7cfaa', dark: '#6e8c60', light: '#e2efd9' }
+      ]
+    },
+    {
+      id: 'shelf', name: '矮书架', price: 32, w: 60, h: 68,
+      desc: '放几本小书和摆件。', tag: '所有宠物',
+      colors: [
+        { name: '原木', main: '#c99b72', dark: '#7c573f', light: '#e8c8a8' },
+        { name: '奶白', main: '#e9dfd0', dark: '#9a8878', light: '#f8f2e8' },
+        { name: '灰蓝', main: '#9fb3bf', dark: '#5d7480', light: '#d9e4e9' }
+      ]
+    },
+    {
+      id: 'cushion', name: '软垫', price: 24, w: 64, h: 22,
+      desc: '摊在地上，趴着最舒服。', tag: '所有宠物',
+      colors: [
+        { name: '蜜桃', main: '#efb2a2', dark: '#a96555', light: '#fad9d0' },
+        { name: '薄荷', main: '#a9d5c1', dark: '#5d8c76', light: '#dff2e8' },
+        { name: '丁香', main: '#c9b7dc', dark: '#7c6694', light: '#ebe2f5' }
+      ]
+    },
+    {
+      id: 'lamp', name: '落地灯', price: 28, w: 36, h: 82,
+      desc: '晚上会亮一盏暖灯。', tag: '所有宠物',
+      colors: [
+        { name: '暖黄', main: '#f1d28f', dark: '#9d7b3f', light: '#fff3cd' },
+        { name: '奶白', main: '#eee6d8', dark: '#9a8c7c', light: '#fffaf0' },
+        { name: '雾粉', main: '#e9bdba', dark: '#9e6c69', light: '#fbe6e3' }
+      ]
+    },
+    {
+      id: 'plant', name: '绿植', price: 26, w: 40, h: 58,
+      desc: '一盆好养活的叶子。', tag: '所有宠物',
+      colors: [
+        { name: '常绿', main: '#8fbd83', dark: '#4f7a4c', light: '#c8e3bd' },
+        { name: '嫩芽', main: '#b9d18b', dark: '#6f8a48', light: '#e4f0c7' },
+        { name: '紫叶', main: '#b79ac9', dark: '#715b86', light: '#e8daf1' }
+      ]
+    },
+    {
+      id: 'litter_box', name: '猫砂盆', price: 28, w: 58, h: 30,
+      desc: '猫咪专用，最多积攒 5 次。', tag: '猫咪专用', speciesOnly: 'cat',
+      colors: [
+        { name: '奶白', main: '#e9dfd0', dark: '#8b7a6a', light: '#faf3e8' },
+        { name: '雾蓝', main: '#a9c9d8', dark: '#587b8c', light: '#dcecf2' },
+        { name: '豆粉', main: '#e7b5be', dark: '#9b5f6b', light: '#f9dde2' }
+      ]
+    }
+  ];
+  var FURNITURE_BY_ID = {};
+  FURNITURE.forEach(function (f) { FURNITURE_BY_ID[f.id] = f; });
+  var CAT_LABEL = { food: '食物', drink: '饮水', toy: '玩具', furniture: '家具' };
   var PREF_LABEL = { cat: '猫咪', dog: '狗狗', rabbit: '兔子', hamster: '仓鼠' };
 
   function itemsOf(cat) { return ITEMS.filter(function (it) { return it.cat === cat; }); }
@@ -1146,10 +1550,25 @@
       profile.stats.mood = clamp(profile.stats.mood + it.mood + (preferred ? 4 : 0), 0, 100);
     }
     if (it.clean) profile.stats.clean = clamp(profile.stats.clean + it.clean, 0, 100);
+    var overfeedLoss = 0;
+    if (it.cat === 'food' || it.cat === 'drink') {
+      recentIntake.push(t);
+      recentIntake = recentIntake.filter(function (v) { return t - v < 60; });
+      if (recentIntake.length >= 3) {
+        overfeedLoss = Math.min(9, 3 + (recentIntake.length - 3) * 2);
+        profile.stats.health = clamp((profile.stats.health || 90) - overfeedLoss, 0, 100);
+      }
+    }
     profile.totalCare++;
     petState.mode = 'idle';
     petState.pose = 'stand';
     petState.idleT = rand(3, 6);
+    petState.scratchTarget = null;
+    petState.scratchPending = null;
+    petState.pottyType = null;
+    petState.pottyPending = null;
+    petState.pottyBox = null;
+    petState.pottyT = 0;
     actionFx = {
       type: it.cat === 'food' ? 'feed' : (it.cat === 'drink' ? 'water' : 'play'),
       itemId: id,
@@ -1158,12 +1577,14 @@
     };
     var line = ITEM_LINES[id] || (it.cat === 'toy' ? '再玩一会儿嘛！' : (it.cat === 'food' ? '好吃，谢谢～' : '咕嘟咕嘟，好喝～'));
     if (preferred) line = '最喜欢！' + line;
+    if (overfeedLoss > 0) line = '吃得太急了…肚子有点不舒服…';
     showBubble(line, 3.1);
     floaters.length = 0;
     var psize = petDisplaySize();
     var fy = petGroundY() - psize * 0.74;
     addFloater(prim.label + ' +' + Math.round(gain), prim.color, clamp(petState.x + psize * 0.5, 52, 308), fy);
     if (preferred) addFloater('超级喜欢 +4 心情', '#c96880', clamp(petState.x - psize * 0.5, 52, 308), fy + 14);
+    if (overfeedLoss > 0) addFloater('健康 -' + overfeedLoss, '#b35a5a', clamp(petState.x - psize * 0.5, 52, 308), fy + 28);
     spawnItemParticles(it, psize, preferred);
     if (it.cat === 'food') sfx.feed();
     else if (it.cat === 'drink') sfx.water();
@@ -1213,6 +1634,10 @@
     else if (it.id === 'chew') { crumb('#c79a63', 6); sparkle(1, '#f1d79d'); }
     else if (it.id === 'jerky') crumb('#a85a44', 6);
     else if (it.id === 'can') { crumb('#c97868', 7); sparkle(3, '#f6d36f'); }
+    else if (it.id === 'catfood') crumb('#e9895f', 6);
+    else if (it.id === 'dogfood') crumb('#9c623e', 6);
+    else if (it.id === 'rabbitfood') { crumb('#e59a4f', 4); crumb('#8fbd6e', 2); }
+    else if (it.id === 'hamsterfood') crumb('#d8c08a', 7);
     else if (it.id === 'water') drop('#8ccbe9', 8);
     else if (it.id === 'milk') drop('#fff8e8', 8);
     else if (it.id === 'juice') drop('#ef9d4f', 8);
@@ -1242,6 +1667,103 @@
       }
     }
     if (it) useItem(it.id);
+  }
+
+  function ownedFurnitureList() {
+    if (!profile || !profile.furniture) return [];
+    return FURNITURE.filter(function (def) { return !!profile.furniture[def.id]; }).map(function (def) {
+      return { def: def, f: profile.furniture[def.id] };
+    });
+  }
+
+  function furnitureDefaultPos() {
+    var n = ownedFurnitureList().length;
+    var b = petBounds();
+    return {
+      x: clamp(100 + (n % 3) * 80, 42, VW - 42),
+      y: clamp(VH - 218 - Math.floor(n / 3) * 40, b.floorY + 42, VH - 168)
+    };
+  }
+
+  function buyFurniture(id) {
+    var def = FURNITURE_BY_ID[id];
+    if (!def || !profile) return;
+    if (def.speciesOnly && profile.species !== def.speciesOnly) {
+      shopMsg = { text: '这是猫咪专用家具，其他小动物用不了。', until: t + 1.8, good: false };
+      sfx.nope();
+      return;
+    }
+    if (profile.furniture[id]) {
+      shopMsg = { text: '这件家具已经拥有啦，去布置吧。', until: t + 1.8, good: true };
+      sfx.nope();
+      return;
+    }
+    if (profile.coins < def.price) {
+      shopMsg = { text: '金币不够，先答题赚钱吧。', until: t + 1.8, good: false };
+      sfx.nope();
+      return;
+    }
+    var pos = furnitureDefaultPos();
+    profile.coins -= def.price;
+    profile.furniture[id] = { x: pos.x, y: pos.y, color: 0, wear: 0, litter: 0 };
+    shopMsg = { text: '买到「' + def.name + '」啦，去布置房间吧。', until: t + 2, good: true };
+    sfx.coin();
+    saveNow();
+  }
+
+  function openDecorate(id) {
+    if (!profile) return;
+    helpOpen = false;
+    shopOpen = false;
+    quizOpen = false;
+    inventoryKind = null;
+    decorateMode = true;
+    decoMsg = null;
+    var owned = ownedFurnitureList();
+    selectedFurniture = id && profile.furniture[id] ? id : (owned.length ? owned[0].def.id : null);
+    sfx.tap();
+  }
+
+  function setFurnitureColor(id, colorIdx) {
+    var def = FURNITURE_BY_ID[id];
+    var f = profile && profile.furniture && profile.furniture[id];
+    if (!def || !f) return;
+    f.color = clamp(colorIdx, 0, def.colors.length - 1);
+    saveNow();
+    sfx.tap();
+  }
+
+  function moveFurnitureTo(id, x, y) {
+    var f = profile && profile.furniture && profile.furniture[id];
+    if (!f) return;
+    var b = petBounds();
+    f.x = clamp(x, 34, VW - 34);
+    f.y = clamp(y, b.floorY + 38, VH - 162);
+    saveNow();
+    sfx.tap();
+  }
+
+  function repairFurniture(id) {
+    var f = profile && profile.furniture && profile.furniture[id];
+    if (!f || f.wear <= 0) return;
+    if (profile.coins < 8) {
+      decoMsg = { text: '修理需要 8 金币。', until: t + 1.8, good: false };
+      sfx.nope();
+      return;
+    }
+    profile.coins -= 8;
+    f.wear = 0;
+    decoMsg = { text: '修好啦，和新的一样。', until: t + 1.8, good: true };
+    sfx.coin();
+    saveNow();
+  }
+
+  function exitDecorate() {
+    decorateMode = false;
+    selectedFurniture = null;
+    decoMsg = null;
+    saveNow();
+    sfx.tap();
   }
 
   function statIconKind(k) { return k; }
@@ -1279,10 +1801,12 @@
   function petExpression() {
     var ae = actionExpression();
     if (ae) return ae;
+    if (t - lastScoldAt < 3.2) return 'sad';
     if (t - lastPetAt < 1.2) return 'love';
     var sl = sadLevel();
     if (sl >= 2) return 'cry';
     if (sl >= 1) return 'sad';
+    if (profile && profile.stats.health < 30) return 'sad';
     return 'happy';
   }
 
@@ -1359,6 +1883,12 @@
     petState.mode = 'idle';
     petState.pose = 'stand';
     petState.idleT = rand(3, 6);
+    petState.scratchTarget = null;
+    petState.scratchPending = null;
+    petState.pottyType = null;
+    petState.pottyPending = null;
+    petState.pottyBox = null;
+    petState.pottyT = 0;
     actionFx = { type: 'bath', age: 0, dur: 2.9 };
     showBubble('呜…泡泡进眼睛了…', 3.1);
     floaters.length = 0;
@@ -1381,7 +1911,12 @@
   }
 
   function petThePet() {
-    if (!profile || phase !== 'home' || helpOpen) return;
+    if (!profile || phase !== 'home' || uiOpen()) return;
+    if (petState.mode === 'potty' || petState.pottyPending) return;
+    if (petState.mode === 'scratch' || petState.scratchPending) {
+      stopScratch(true);
+      return;
+    }
     if (t - lastPetAt < 5) return;
     lastPetAt = t;
     profile.stats.mood = clamp(profile.stats.mood + 2, 0, 100);
@@ -1407,8 +1942,11 @@
 
   function updateOverlays(dt) {
     if (shopMsg && t >= shopMsg.until) shopMsg = null;
-    if (quizOpen && quiz && !quiz.done && quiz.selected != null && t >= quiz.feedbackUntil) {
-      quiz.selected = null;
+    if (decoMsg && t >= decoMsg.until) decoMsg = null;
+    if (quizOpen && quiz && !quiz.done && quiz.answered && t >= quiz.feedbackUntil) {
+      quiz.answered = false;
+      quiz.chosen = [];
+      quiz.feedbackUntil = 0;
       quiz.i++;
       if (quiz.i >= quiz.qs.length) {
         quiz.i = quiz.qs.length - 1;
@@ -1421,11 +1959,27 @@
     nowMs = Date.now();
     if (phase === 'home' && profile && !helpOpen) {
       decayProfile(dt);
+      var sHealth = profile.stats;
+      var litterN = (profile.furniture && profile.furniture.litter_box) ? (profile.furniture.litter_box.litter || 0) : 0;
+      var dirtyLoad = (profile.waste ? profile.waste.length : 0) + litterN * 0.5;
+      if (dirtyLoad <= 0 && sHealth.clean > 55 && sHealth.hunger > 25 && sHealth.thirst > 25 && sHealth.health < 100) {
+        sHealth.health = clamp(sHealth.health + dt * 0.022, 0, 100);
+      }
+      wasteDecayTimer -= dt;
+      if (wasteDecayTimer <= 0) {
+        wasteDecayTimer = 10;
+        if (dirtyLoad > 0) {
+          sHealth.clean = clamp(sHealth.clean - 1.3 * dirtyLoad, 0, 100);
+          sHealth.mood = clamp(sHealth.mood - 0.65 * dirtyLoad, 0, 100);
+          sHealth.health = clamp(sHealth.health - 0.45 * dirtyLoad, 0, 100);
+          if (Math.random() < 0.22) showBubble('家里有点臭…', 2.8);
+        }
+      }
       saveTimer -= dt;
       if (saveTimer <= 0) { saveNow(); saveTimer = 5; }
     }
     if (profile) {
-      ['hunger', 'thirst', 'mood', 'clean'].forEach(function (k) {
+      ['hunger', 'thirst', 'mood', 'clean', 'health'].forEach(function (k) {
         shown[k] = lerp(shown[k], profile.stats[k], Math.min(1, dt * 8));
       });
     }
@@ -2157,6 +2711,8 @@
       ctx.moveTo(x + 13, y - 33); ctx.lineTo(x + 19, y - 33);
       ctx.stroke();
       ctx.restore();
+    } else if (it.id === 'catfood' || it.id === 'dogfood' || it.id === 'rabbitfood' || it.id === 'hamsterfood') {
+      drawItemIcon(it.icon, x, y - 22 + bob, 37);
     } else if (it.id === 'milk') {
       ell(ctx, x, y - 2, 15, 4.5, '#fff8e8', '#d9b79a', 1.1);
       drawItemIconRot('milk', x - 3, y - 25 + bob, 34, -0.12);
@@ -2699,6 +3255,318 @@
 
   }
 
+  function furnitureColor(def, f) {
+    return def.colors[clamp(f.color || 0, 0, def.colors.length - 1)] || def.colors[0];
+  }
+
+  function drawWaste(w) {
+    if (!w) return;
+    var x = w.x, y = w.y;
+    ctx.save();
+    ctx.globalAlpha = 0.13;
+    ell(ctx, x, y + 2, 17, 5, '#5a4037', null, 0);
+    ctx.globalAlpha = 1;
+    if (w.type === 'pee' || w.type === 'loose') {
+      var col = w.type === 'pee' ? '#e8cf78' : '#c6a35f';
+      ell(ctx, x, y - 2, 15, 5, col, null, 0);
+      ell(ctx, x - 5, y - 4, 8, 3.4, 'rgba(255,244,200,0.45)', null, 0);
+      ell(ctx, x + 7, y - 1, 5, 2.5, col, null, 0);
+      if (w.type === 'loose') {
+        for (var i = 0; i < 4; i++) {
+          ell(ctx, x - 8 + i * 5, y - 3 + (i % 2), 1.6, 1.2, '#8b6a3e', null, 0);
+        }
+      }
+    } else {
+      ell(ctx, x - 4, y - 4, 7, 4, '#8d6346', null, 0);
+      ell(ctx, x + 4, y - 3, 7, 4, '#7b5539', null, 0);
+      ell(ctx, x, y - 8, 5.5, 4, '#9a6c4c', null, 0);
+      ctx.strokeStyle = 'rgba(70,45,30,0.45)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.arc(x - 1, y - 5, 3, 0.2, 2.8);
+      ctx.stroke();
+    }
+    // stink wisps
+    ctx.save();
+    ctx.globalAlpha = 0.3 + Math.sin(t * 2.2 + x) * 0.08;
+    ctx.strokeStyle = '#8e7b62';
+    ctx.lineWidth = 1;
+    for (var s = 0; s < 2; s++) {
+      ctx.beginPath();
+      ctx.moveTo(x - 5 + s * 10, y - 14);
+      ctx.quadraticCurveTo(x - 9 + s * 10, y - 20, x - 4 + s * 10, y - 25);
+      ctx.stroke();
+    }
+    ctx.restore();
+    registerHit('cleanWaste', x - 20, y - 27, 40, 32, w.id);
+  }
+
+  function drawWastes() {
+    if (!profile || !profile.waste) return;
+    for (var i = 0; i < profile.waste.length; i++) drawWaste(profile.waste[i]);
+  }
+
+  function cleanWaste(id) {
+    if (!profile || !profile.waste) return;
+    var idx = -1;
+    for (var i = 0; i < profile.waste.length; i++) {
+      if (profile.waste[i].id === id) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    profile.waste.splice(idx, 1);
+    profile.stats.clean = clamp(profile.stats.clean + 2, 0, 100);
+    profile.stats.mood = clamp(profile.stats.mood + 1, 0, 100);
+    showBubble('清理干净啦。', 2.2);
+    sfx.tap();
+    saveNow();
+  }
+
+  function cleanLitter() {
+    if (!profile || !profile.furniture || !profile.furniture.litter_box) return;
+    var f = profile.furniture.litter_box;
+    if (!(f.litter > 0)) return;
+    f.litter = 0;
+    profile.stats.clean = clamp(profile.stats.clean + 4, 0, 100);
+    profile.stats.mood = clamp(profile.stats.mood + 2, 0, 100);
+    showBubble('猫砂盆铲干净了。', 2.4);
+    sfx.tap();
+    saveNow();
+  }
+
+  function drawFurnitureWear(def, f, col) {
+    if (!f.wear) return;
+    var n = Math.min(5, 1 + Math.floor(f.wear / 22));
+    ctx.save();
+    ctx.strokeStyle = f.wear >= 90 ? 'rgba(92,62,48,0.8)' : 'rgba(110,78,60,0.55)';
+    ctx.lineWidth = 1.2;
+    for (var i = 0; i < n; i++) {
+      var sx = f.x - def.w * 0.22 + i * def.w * 0.13;
+      var sy = f.y - def.h * (0.35 + (i % 3) * 0.13);
+      ctx.beginPath();
+      ctx.moveTo(sx - 4, sy - 3);
+      ctx.lineTo(sx + 3, sy + 4);
+      ctx.moveTo(sx + 1, sy - 4);
+      ctx.lineTo(sx + 6, sy + 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawFurnitureItem(def, f, selected) {
+    var col = furnitureColor(def, f);
+    var x = f.x, y = f.y;
+    var shaking = petState.mode === 'scratch' && petState.scratchTarget === def.id;
+    ctx.save();
+    if (shaking) ctx.translate(Math.sin(t * 46) * 1.4, 0);
+    // shadow
+    ctx.globalAlpha = 0.16;
+    ell(ctx, x + 3, y + 4, def.w * 0.46, 6, '#5a4037', null, 0);
+    ctx.globalAlpha = 1;
+
+    if (def.id === 'cat_tree') {
+      ell(ctx, x, y - 2, 26, 7, col.dark, null, 0);
+      ell(ctx, x, y - 4, 23, 5.5, col.main, null, 0);
+      // post
+      ctx.fillStyle = col.light;
+      ctx.fillRect(x - 5, y - 68, 10, 64);
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(x - 5, y - 68, 10, 64);
+      // platforms
+      ell(ctx, x, y - 38, 25, 6.5, col.main, col.dark, 1.3);
+      ell(ctx, x + 8, y - 66, 20, 6, col.main, col.dark, 1.3);
+      // little house on top
+      ctx.fillStyle = col.main;
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.4;
+      rr(ctx, x + 1, y - 84, 17, 17, 4); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = col.light;
+      ctx.beginPath();
+      ctx.moveTo(x - 1, y - 83); ctx.lineTo(x + 9.5, y - 92); ctx.lineTo(x + 20, y - 83);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      // dangling ball
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x - 13, y - 42); ctx.lineTo(x - 13, y - 25); ctx.stroke();
+      ell(ctx, x - 13, y - 23, 4, 4, '#ef9fae', col.dark, 1);
+    } else if (def.id === 'sofa') {
+      // legs
+      ctx.fillStyle = col.dark;
+      ctx.fillRect(x - 28, y - 6, 4, 7);
+      ctx.fillRect(x + 24, y - 6, 4, 7);
+      // back
+      ctx.fillStyle = col.main;
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.6;
+      rr(ctx, x - 32, y - 45, 64, 27, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = col.light;
+      rr(ctx, x - 25, y - 40, 50, 15, 5); ctx.fill();
+      // seat
+      ctx.fillStyle = col.main;
+      rr(ctx, x - 37, y - 25, 74, 20, 6); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = col.light;
+      rr(ctx, x - 30, y - 22, 60, 10, 5); ctx.fill();
+      // arms
+      ctx.fillStyle = col.main;
+      rr(ctx, x - 41, y - 28, 11, 24, 5); ctx.fill(); ctx.stroke();
+      rr(ctx, x + 30, y - 28, 11, 24, 5); ctx.fill(); ctx.stroke();
+      // cushions
+      ell(ctx, x - 13, y - 28, 10, 4, col.light, null, 0);
+      ell(ctx, x + 12, y - 28, 10, 4, col.light, null, 0);
+    } else if (def.id === 'shelf') {
+      ctx.fillStyle = col.main;
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.6;
+      rr(ctx, x - 28, y - 64, 56, 62, 4); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = col.light;
+      ctx.fillRect(x - 24, y - 60, 48, 2);
+      for (var s = 0; s < 2; s++) {
+        ctx.fillStyle = col.dark;
+        ctx.fillRect(x - 24, y - 42 + s * 22, 48, 3);
+      }
+      // books
+      var bcol = ['#e9899d', '#9fc9e6', '#f4c37a', '#9fceb6', '#c9b7dc'];
+      for (var b = 0; b < 5; b++) {
+        ctx.fillStyle = bcol[b];
+        ctx.fillRect(x - 21 + b * 8, y - 58 + (b % 2) * 2, 5, 14);
+      }
+      for (var b2 = 0; b2 < 4; b2++) {
+        ctx.fillStyle = bcol[(b2 + 2) % 5];
+        ctx.fillRect(x - 20 + b2 * 9, y - 37, 6, 12);
+      }
+      // tiny plant
+      ctx.fillStyle = '#d78f63'; ctx.fillRect(x + 14, y - 36, 9, 7);
+      ell(ctx, x + 18, y - 40, 4, 5, '#8cbf8c', null, 0);
+    } else if (def.id === 'cushion') {
+      ell(ctx, x, y - 7, 31, 10, col.dark, null, 0);
+      ell(ctx, x, y - 10, 29, 9, col.main, col.dark, 1.4);
+      ell(ctx, x, y - 12, 21, 6, col.light, null, 0);
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x - 19, y - 11); ctx.lineTo(x + 19, y - 11);
+      ctx.stroke();
+      ell(ctx, x, y - 12, 2, 1.5, col.dark, null, 0);
+    } else if (def.id === 'lamp') {
+      // glow
+      ctx.save();
+      ctx.globalAlpha = 0.16;
+      ell(ctx, x, y - 56, 28, 28, '#ffe6a4', null, 0);
+      ctx.restore();
+      // base
+      ell(ctx, x, y - 3, 13, 5, col.dark, null, 0);
+      ell(ctx, x, y - 6, 11, 4, col.main, col.dark, 1.2);
+      // pole
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(x, y - 8); ctx.lineTo(x, y - 55); ctx.stroke();
+      // shade
+      ctx.fillStyle = col.main;
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x - 15, y - 55); ctx.lineTo(x + 15, y - 55);
+      ctx.lineTo(x + 11, y - 76); ctx.lineTo(x - 11, y - 76);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fff3c4';
+      ctx.fillRect(x - 9, y - 75, 18, 4);
+      ctx.fillStyle = col.light;
+      ctx.fillRect(x - 1, y - 54, 2, 3);
+    } else if (def.id === 'plant') {
+      // pot
+      ctx.fillStyle = '#d78f63';
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(x - 13, y - 24); ctx.lineTo(x + 13, y - 24);
+      ctx.lineTo(x + 9, y - 2); ctx.lineTo(x - 9, y - 2);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#eab08a';
+      ctx.fillRect(x - 14, y - 27, 28, 5);
+      ctx.strokeStyle = col.dark;
+      ctx.strokeRect(x - 14, y - 27, 28, 5);
+      // leaves
+      ctx.fillStyle = col.main;
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1;
+      ell(ctx, x - 8, y - 40, 8, 13, col.main, col.dark, 1);
+      ell(ctx, x + 9, y - 42, 8, 14, col.light, col.dark, 1);
+      ell(ctx, x, y - 52, 7, 13, col.main, col.dark, 1);
+      ctx.strokeStyle = col.dark;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 28); ctx.lineTo(x, y - 48);
+      ctx.moveTo(x, y - 36); ctx.lineTo(x - 9, y - 42);
+      ctx.moveTo(x, y - 38); ctx.lineTo(x + 9, y - 44);
+      ctx.stroke();
+    } else if (def.id === 'litter_box') {
+      // tray
+      ctx.fillStyle = col.main;
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.6;
+      rr(ctx, x - 27, y - 20, 54, 18, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = col.light;
+      rr(ctx, x - 23, y - 18, 46, 5, 3); ctx.fill();
+      // litter
+      ctx.fillStyle = '#ead9b8';
+      rr(ctx, x - 21, y - 15, 42, 8, 3); ctx.fill();
+      ctx.fillStyle = '#f6ead2';
+      for (var lb = 0; lb < 7; lb++) {
+        ctx.fillRect(Math.round(x - 17 + lb * 5), Math.round(y - 13 + (lb % 2)), 2, 1.5);
+      }
+      // clumps
+      var litterN = clamp(Math.floor(f.litter || 0), 0, 5);
+      for (var lc = 0; lc < litterN; lc++) {
+        ell(ctx, x - 15 + lc * 7.5, y - 11, 3.4, 2.2, lc % 2 ? '#a88a66' : '#b79a74', null, 0);
+      }
+      // front rim and scoop
+      ctx.strokeStyle = col.dark;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(x - 26, y - 4); ctx.lineTo(x + 26, y - 4);
+      ctx.stroke();
+      ctx.strokeStyle = '#b88d4e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x + 24, y - 7); ctx.lineTo(x + 33, y - 26);
+      ctx.stroke();
+      ctx.fillStyle = '#e7c27e';
+      ell(ctx, x + 34, y - 28, 4, 2.5, '#e7c27e', '#8b6a3e', 0.8);
+      // capacity badge
+      panel(x - 18, y - 39, 36, 16, 5, litterN >= 5 ? '#fff0ec' : '#fffaf0', litterN >= 5 ? '#d58b8b' : '#c9a189', 'rgba(90,60,45,0.08)');
+      text(litterN + ' / 5', x, y - 31, 7.5, litterN >= 5 ? '#b06068' : '#8c6b5a', 'center', 'bold');
+      if (litterN > 0) {
+        ctx.save();
+        ctx.globalAlpha = 0.45 + Math.sin(t * 2.5) * 0.12;
+        ctx.strokeStyle = '#9a8b6e';
+        ctx.lineWidth = 1;
+        for (var sk = 0; sk < 2; sk++) {
+          ctx.beginPath();
+          ctx.moveTo(x - 8 + sk * 14, y - 43);
+          ctx.quadraticCurveTo(x - 12 + sk * 14, y - 49, x - 7 + sk * 14, y - 54);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    if (petState.mode === 'scratch' && petState.scratchTarget === def.id) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,244,231,0.9)';
+      ctx.lineWidth = 1.4;
+      for (var c = 0; c < 3; c++) {
+        var sx = x - 9 + c * 7;
+        var sy = y - def.h * 0.58 + Math.sin(t * 20 + c) * 2;
+        ctx.beginPath();
+        ctx.moveTo(sx - 3, sy - 4);
+        ctx.lineTo(sx + 2, sy + 4);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    drawFurnitureWear(def, f, col);
+    ctx.restore();
+  }
+
   function drawRoomFurniture() {
     var stage = defaultPetY();
     drawToyBasket(30, stage - 18);
@@ -3118,6 +3986,14 @@
       ctx.arc(8, 6, 2.8, Math.PI, 0);
       ctx.stroke();
       heartOn(ctx, 8, 10, 1.4, '#e9899d');
+    } else if (kind === 'health') {
+      heartOn(ctx, 8, 8.5, 5.4, '#e58b8b');
+      ctx.strokeStyle = '#fff8f5';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(4.5, 8.5); ctx.lineTo(6.5, 8.5); ctx.lineTo(7.6, 6.6);
+      ctx.lineTo(9, 10.4); ctx.lineTo(10.2, 8.5); ctx.lineTo(11.5, 8.5);
+      ctx.stroke();
     } else if (kind === 'speaker') {
       ctx.fillStyle = '#6d5142';
       ctx.beginPath();
@@ -3138,6 +4014,18 @@
   }
 
   /* ------------------------------------------------------------------ header */
+  function drawScratchPrompt() {
+    if (!profile || decorateMode || petState.mode !== 'scratch') return;
+    var f = petState.scratchTarget && profile.furniture ? profile.furniture[petState.scratchTarget] : null;
+    var def = f ? FURNITURE_BY_ID[petState.scratchTarget] : null;
+    var w = 58, h = 24;
+    var bx = clamp((f ? f.x : petState.x) - w / 2, 18, VW - w - 18);
+    var by = clamp(f && def ? f.y - def.h - 36 : petGroundY() - petDisplaySize() * 1.25, 196, VH - 180);
+    panel(bx, by, w, h, 8, '#fff3ee', '#d58b8b', 'rgba(90,60,45,0.12)');
+    text('制止', bx + w / 2, by + h / 2, 9, '#a34f58', 'center', 'bold');
+    registerHit('stopScratch', bx, by, w, h);
+  }
+
   function drawHeader() {
     if (!profile) return;
     var s = profile.stats;
@@ -3180,17 +4068,17 @@
     if (!profile) return;
     var s = profile.stats;
     panel(8, 44, 344, 116, 13, 'rgba(255,250,241,0.94)', '#d3ab92', 'rgba(120,80,60,0.14)');
-    var keys = ['hunger', 'thirst', 'mood', 'clean'];
-    var labels = { hunger: '饱腹', thirst: '水分', mood: '心情', clean: '清洁' };
-    var colors = { hunger: '#f0a65c', thirst: '#7fc1e8', mood: '#ef8fa6', clean: '#7fcbb0' };
-    var darks = { hunger: '#b96f30', thirst: '#4688b0', mood: '#b85a72', clean: '#4b937b' };
-    for (var i = 0; i < 4; i++) {
+    var keys = ['hunger', 'thirst', 'mood', 'clean', 'health'];
+    var labels = { hunger: '饱腹', thirst: '水分', mood: '心情', clean: '清洁', health: '健康' };
+    var colors = { hunger: '#f0a65c', thirst: '#7fc1e8', mood: '#ef8fa6', clean: '#7fcbb0', health: '#e58b8b' };
+    var darks = { hunger: '#b96f30', thirst: '#4688b0', mood: '#b85a72', clean: '#4b937b', health: '#b35a5a' };
+    for (var i = 0; i < keys.length; i++) {
       var k = keys[i];
-      var col = i % 2;
-      var row = Math.floor(i / 2);
-      var x = 14 + col * 168;
+      var col = i % 3;
+      var row = Math.floor(i / 3);
+      var x = 14 + col * 110;
       var y = 50 + row * 53;
-      drawStatCard(x, y, 164, 48, k, labels[k], colors[k], darks[k], shown[k]);
+      drawStatCard(x, y, 106, 48, k, labels[k], colors[k], darks[k], shown[k]);
     }
   }
 
@@ -3234,7 +4122,10 @@
     // 25% tick
     ctx.fillStyle = 'rgba(120,90,70,0.18)';
     ctx.fillRect(Math.round(bx + bw * 0.25), by + 1, 1, 5);
-    text(statStatus(value), x + 28, y + 37, 7.4, low ? '#c95d6f' : '#bfa697', 'left', 'normal');
+    var statText = k === 'health'
+      ? (value >= 70 ? '健康' : value >= 40 ? '有点虚弱' : '需要休息')
+      : statStatus(value);
+    text(statText, x + 28, y + 37, 7.4, low ? '#c95d6f' : '#bfa697', 'left', 'normal');
     ctx.restore();
   }
 
@@ -3359,19 +4250,43 @@
     var floorTop = roomFloorY();
     registerHit('floor', 0, floorTop, VW, Math.max(24, VH - 140 - floorTop));
     drawMoveTarget();
-    if (petState.y >= defaultPetY()) {
-      drawRoomFurniture();
-      drawPetDisplay();
-    } else {
-      drawPetDisplay();
-      drawRoomFurniture();
+    drawWastes();
+    var scene = [];
+    var stage = defaultPetY();
+    scene.push({ y: stage - 18, draw: function () { drawToyBasket(30, stage - 18); } });
+    scene.push({ y: stage - 22, draw: function () { drawPetBed(275, stage - 22); } });
+    ownedFurnitureList().forEach(function (entry) {
+      scene.push({ y: entry.f.y, draw: function () { drawFurnitureItem(entry.def, entry.f, selectedFurniture === entry.def.id); } });
+    });
+    scene.push({
+      y: petState.y,
+      draw: function () {
+        if (decorateMode) {
+          ctx.save();
+          ctx.globalAlpha = 0.35;
+          drawPetDisplay();
+          ctx.restore();
+        } else {
+          drawPetDisplay();
+        }
+      }
+    });
+    scene.sort(function (a, b) { return a.y - b.y; });
+    for (var si = 0; si < scene.length; si++) scene[si].draw();
+    var lb = profile.furniture ? profile.furniture.litter_box : null;
+    if (lb && (lb.litter || 0) > 0) {
+      registerHit('cleanLitter', lb.x - 30, lb.y - 44, 60, 48);
     }
     drawParticles();
     drawFloaters();
     drawSpeechBubble();
+    drawScratchPrompt();
     drawHeader();
     drawStats();
-    if (t < petHintUntil) {
+    var hasWaste = (profile.waste && profile.waste.length > 0) || (lb && (lb.litter || 0) > 0);
+    if (hasWaste && !decorateMode) {
+      text('点排泄物清理 · 点猫砂盆铲屎', VW / 2, VH - 149, 8.2, 'rgba(160,80,80,0.72)', 'center', 'bold');
+    } else if (t < petHintUntil && !decorateMode) {
       text('点地板散步 · 点宠物摸摸头', VW / 2, VH - 149, 8, 'rgba(122,90,72,0.62)', 'center', 'normal');
     }
     drawActionBar();
@@ -3472,7 +4387,7 @@
     ell(ctx, 292, 64, 2, 2, '#b98e72', null, 0);
     text('像素宠物屋', 180, 84, 27, '#5b4a42', 'center', 'bold');
     text('和小小的它，慢慢生活', 180, 116, 10.5, '#a67c68', 'center', 'bold');
-    text('PIXEL PET HOME', 180, 134, 7.2, '#c3a08b', 'center', 'bold');
+    text('PIXEL PET HOME · v1.3', 180, 134, 7, '#c3a08b', 'center', 'bold');
     // pet center
     var ground = VH - 245;
     ctx.globalAlpha = 0.18;
@@ -3737,8 +4652,8 @@
     text('状态再差它也不会死掉，只会可怜巴巴地等你。', x + 18, ly + 50, 9, '#c4626c', 'left', 'bold');
     text('心情 ≥ 70 时，它会摇尾巴、眨眼、蹦蹦跳跳。', x + 18, ly + 66, 8.4, '#a37b67', 'left', 'normal');
     text('心情 < 70 时，耳朵会垂下来，还会偷偷掉眼泪。', x + 18, ly + 80, 8.4, '#a37b67', 'left', 'normal');
-    text('点地板可以让它散步；它也会自己坐下或趴下。', x + 18, ly + 94, 8.4, '#a37b67', 'left', 'normal');
-    text('右上角商店：答题赚金币，买食物、饮水和玩具。', x + 18, ly + 108, 8.2, '#7d6254', 'left', 'bold');
+    text('点地板散步；拆家具时点它或「制止」，心情会下降。', x + 18, ly + 94, 7.8, '#a37b67', 'left', 'normal');
+    text('右上角商店：答题赚金币，买食物、饮水、玩具和家具。', x + 18, ly + 108, 7.8, '#7d6254', 'left', 'bold');
     // close button
     var cby = y + h - 58;
     panel(x + 74, cby, w - 148, 40, 11, '#ef9fae', '#a85f70', 'rgba(80,50,45,0.12)');
@@ -3819,6 +4734,29 @@
       rr(ctx, 9, 12, 14, 9, 2); ctx.fill();
       text('肉', 16, 16, 6, '#fff7ef', 'center', 'bold');
       ctx.fillStyle = '#b9c3c3'; ctx.fillRect(9, 24, 14, 2);
+    } else if (id === 'catfood' || id === 'dogfood' || id === 'rabbitfood' || id === 'hamsterfood') {
+      var bowlCol = id === 'catfood' ? '#efa96b' : id === 'dogfood' ? '#c99a6b' : id === 'rabbitfood' ? '#b7cf8f' : '#d8c08a';
+      ctx.beginPath();
+      ctx.moveTo(4, 18); ctx.quadraticCurveTo(7, 30, 16, 30); ctx.quadraticCurveTo(25, 30, 28, 18); ctx.closePath();
+      ctx.fillStyle = bowlCol; ctx.fill(); ctx.strokeStyle = '#6d5142'; ctx.lineWidth = 1.3; ctx.stroke();
+      ell(ctx, 16, 18, 11, 3.2, '#fff0d2', '#6d5142', 1);
+      ctx.fillStyle = id === 'catfood' ? '#e9895f' : id === 'dogfood' ? '#9c623e' : id === 'rabbitfood' ? '#e59a4f' : '#b28a53';
+      for (var k = 0; k < 5; k++) ell(ctx, 10 + k * 3, 16 + (k % 2), 1.5, 1.1, ctx.fillStyle, null, 0);
+      ctx.strokeStyle = '#6d5142'; ctx.lineWidth = 1.2;
+      if (id === 'catfood') {
+        ctx.beginPath(); ctx.moveTo(12, 10); ctx.quadraticCurveTo(16, 5, 20, 10); ctx.quadraticCurveTo(16, 13, 12, 10); ctx.stroke();
+      } else if (id === 'dogfood') {
+        ctx.beginPath(); ctx.moveTo(10, 9); ctx.quadraticCurveTo(16, 5, 22, 9); ctx.stroke();
+        ell(ctx, 10, 9, 2, 2, '#f6e6c8', '#6d5142', 1);
+        ell(ctx, 22, 9, 2, 2, '#f6e6c8', '#6d5142', 1);
+      } else if (id === 'rabbitfood') {
+        poly(ctx, [[16, 4], [12, 10], [20, 10]], '#e2803f', '#8a4a2d', 1);
+        ctx.fillStyle = '#7fb573'; ctx.fillRect(15, 2, 2, 4);
+      } else {
+        ell(ctx, 11, 8, 1.7, 1.2, '#f2df9f', '#8a6a3e', 0.8);
+        ell(ctx, 16, 6, 1.7, 1.2, '#f2df9f', '#8a6a3e', 0.8);
+        ell(ctx, 21, 8, 1.7, 1.2, '#f2df9f', '#8a6a3e', 0.8);
+      }
     } else if (id === 'water') {
       ctx.beginPath();
       ctx.moveTo(16, 4);
@@ -3925,32 +4863,95 @@
     registerHit('buy', x + w - bw - 9, y + h - 31, bw, 24, it.id);
   }
 
+  function drawFurnitureThumb(def, cx, cy) {
+    ctx.save();
+    ctx.translate(cx, cy + 14);
+    ctx.scale(0.27, 0.27);
+    drawFurnitureItem(def, { x: 0, y: 0, color: 0, wear: 0 }, false);
+    ctx.restore();
+  }
+
+  function drawFurnitureCard(def, x, y, w, h) {
+    var owned = !!(profile && profile.furniture && profile.furniture[def.id]);
+    var locked = !!(def.speciesOnly && profile.species !== def.speciesOnly);
+    var f = owned ? profile.furniture[def.id] : null;
+    panel(x, y, w, h, 12, locked ? '#f7f1e8' : (owned ? '#fff4e3' : '#fffaf0'), locked ? '#cdbfae' : (owned ? '#d79a6e' : '#c9a189'), 'rgba(90,60,45,0.12)');
+    ell(ctx, x + 25, y + 27, 19, 19, '#f4eadc', null, 0);
+    drawFurnitureThumb(def, x + 25, y + 27);
+    textFit(def.name, x + 48, y + 15, w - 80, 13, 10, '#5b4a42', 'left', 'bold');
+    text(locked ? '猫咪专用' : (owned ? '已拥有' : '仅一件'), x + w - 10, y + 15, 7.8, locked ? '#b06068' : (owned ? '#b5842f' : '#ad8a74'), 'right', 'bold');
+    textFit(def.desc, x + 48, y + 31, w - 56, 8, 6.8, '#a37b67', 'left', 'normal');
+    if (owned) {
+      text('换色 · 移动 · 可修理', x + 10, y + 53, 7.2, '#b08a75', 'left', 'bold');
+      for (var ci = 0; ci < def.colors.length; ci++) {
+        ell(ctx, x + 13 + ci * 26, y + (h >= 114 ? 68 : 62), 7, 7, def.colors[ci].main, ci === (f.color || 0) ? '#6d5142' : '#d8c2ae', ci === (f.color || 0) ? 1.6 : 1);
+      }
+    } else if (locked) {
+      text('只适合猫咪', x + 10, y + h - 18, 8, '#b06068', 'left', 'bold');
+    } else {
+      drawIcon('coin', x + 17, y + h - 18, 12, null);
+      text(String(def.price), x + 26, y + h - 18, 10, '#8a642f', 'left', 'bold');
+    }
+    var bw = 62;
+    var can = !owned && !locked && profile.coins >= def.price;
+    panel(x + w - bw - 9, y + h - 31, bw, 24, 7, locked ? '#eee5db' : (owned ? '#f6d58d' : (can ? '#f6d58d' : '#eee5db')), locked ? '#c9b6a5' : (owned ? '#b88d4e' : (can ? '#b88d4e' : '#c9b6a5')), 'rgba(90,60,45,0.08)');
+    text(locked ? '不可购买' : (owned ? '布置' : (can ? '购买' : '金币不足')), x + w - 9 - bw / 2, y + h - 19, 8.5, locked ? '#a38d7c' : (owned || can ? '#6d4f34' : '#a38d7c'), 'center', 'bold');
+    if (!locked) registerHit(owned ? 'decorateItem' : 'buyFurniture', x + w - bw - 9, y + h - 31, bw, 24, def.id);
+  }
+
   function drawShop() {
     overlayBackdrop();
     var x = 8, y = 16, w = 344, h = VH - 32;
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
     text('宠物商店', x + 18, y + 25, 20, '#5b4a42', 'left', 'bold');
     drawCoinBadge(x + w - 108, y + 11, 98, 26);
-    var tabs = [['food', '食物'], ['drink', '饮水'], ['toy', '玩具']];
-    for (var i = 0; i < 3; i++) {
-      var tx = x + 16 + i * 106;
+    var tabs = [['food', '食物'], ['drink', '饮水'], ['toy', '玩具'], ['furniture', '家具']];
+    for (var i = 0; i < tabs.length; i++) {
+      var tx = x + 12 + i * 82;
       var sel = shopTab === tabs[i][0];
-      panel(tx, y + 47, 99, 30, 9, sel ? '#f6d58d' : '#fff7e9', sel ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
-      text(tabs[i][1], tx + 49.5, y + 62, 11, sel ? '#6d4f34' : '#9a7863', 'center', 'bold');
-      registerHit('shopTab', tx, y + 47, 99, 30, tabs[i][0]);
+      panel(tx, y + 47, 76, 30, 9, sel ? '#f6d58d' : '#fff7e9', sel ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
+      text(tabs[i][1], tx + 38, y + 62, 10.5, sel ? '#6d4f34' : '#9a7863', 'center', 'bold');
+      registerHit('shopTab', tx, y + 47, 76, 30, tabs[i][0]);
     }
-    var gridTop = y + 88;
+    if (shopTab === 'furniture' && ownedFurnitureList().length) {
+      panel(x + 132, y + 17, 100, 24, 7, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.08)');
+      text('布置房间', x + 182, y + 29, 8.6, '#6d4f34', 'center', 'bold');
+      registerHit('shopDecorate', x + 132, y + 17, 100, 24);
+    }
+    var list = shopTab === 'furniture' ? FURNITURE : itemsOf(shopTab);
+    var perPage = 6;
+    var pages = Math.max(1, Math.ceil(list.length / perPage));
+    if (shopPage >= pages) shopPage = pages - 1;
+    if (shopPage < 0) shopPage = 0;
+    var hasPager = pages > 1;
+    var gridTop = y + (hasPager ? 106 : 88);
     var cardW = 160;
     var gap = 8;
-    var cardH = clamp((VH - 310) / 3, 100, 132);
-    var list = itemsOf(shopTab);
-    for (var j = 0; j < list.length; j++) {
+    var cardH = clamp((VH - (hasPager ? 332 : 312)) / 3, 96, 132);
+    var start = shopPage * perPage;
+    var visible = list.slice(start, start + perPage);
+    for (var j = 0; j < visible.length; j++) {
       var col = j % 2;
       var row = Math.floor(j / 2);
-      drawShopCard(list[j], x + 12 + col * (cardW + gap), gridTop + row * (cardH + gap), cardW, cardH);
+      var cx = x + 12 + col * (cardW + gap);
+      var cy = gridTop + row * (cardH + gap);
+      if (shopTab === 'furniture') drawFurnitureCard(visible[j], cx, cy, cardW, cardH);
+      else drawShopCard(visible[j], cx, cy, cardW, cardH);
+    }
+    if (hasPager) {
+      text(shopPage + 1 + ' / ' + pages, x + w - 92, y + 90, 8.5, '#a37b67', 'center', 'bold');
+      panel(x + w - 68, y + 79, 24, 22, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+      text('‹', x + w - 56, y + 90, 13, '#8c6b5a', 'center', 'bold');
+      registerHit('shopPage', x + w - 68, y + 79, 24, 22, -1);
+      panel(x + w - 38, y + 79, 24, 22, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+      text('›', x + w - 26, y + 90, 13, '#8c6b5a', 'center', 'bold');
+      registerHit('shopPage', x + w - 38, y + 79, 24, 22, 1);
     }
     if (!shopMsg) {
-      text('不同宠物有不同偏好，喂它喜欢的会更开心。', x + w / 2, y + h - 104, 8.2, '#a37b67', 'center', 'normal');
+      var tip = shopTab === 'furniture'
+        ? '家具只能买一件，购买后可换色、移动和修理。'
+        : (shopTab === 'food' ? '猫粮、狗粮、兔粮、鼠粮更适合对应的小动物。' : '不同宠物有不同偏好，喂它喜欢的会更开心。');
+      textFit(tip, x + w / 2, y + h - 104, w - 30, 8.2, 7, '#a37b67', 'center', 'normal');
     }
     if (shopMsg) {
       var msgW = Math.min(300, w - 36);
@@ -3959,7 +4960,7 @@
     }
     var by = y + h - 52;
     panel(x + 16, by, 174, 36, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
-    text('答题赚钱 · 每题 +2 金币', x + 103, by + 18, 9.2, '#6d4f34', 'center', 'bold');
+    text('答题赚钱 · 选难度', x + 103, by + 18, 9.2, '#6d4f34', 'center', 'bold');
     registerHit('shopQuiz', x + 16, by, 174, 36);
     panel(x + w - 136, by, 120, 36, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
     text('回小屋', x + w - 76, by + 18, 10.5, '#8c6b5a', 'center', 'bold');
@@ -3977,7 +4978,12 @@
       return b.price - a.price;
     });
     var w = 304;
-    var h = list.length ? Math.min(VH - 80, 92 + list.length * 54) : 206;
+    var compact = list.length > 6;
+    var step = compact ? 44 : 54;
+    var rowH = compact ? 38 : 46;
+    var h = list.length
+      ? (compact ? Math.min(VH - 50, 62 + list.length * step + 42) : Math.min(VH - 80, 92 + list.length * 54))
+      : 206;
     var x = (VW - w) / 2;
     var y = (VH - h) / 2;
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
@@ -3994,26 +5000,125 @@
       registerHit('closeInventory', x + 162, y + 126, 118, 40);
       return;
     }
+    var top = compact ? 46 : 54;
     for (var i = 0; i < list.length; i++) {
       var it = list[i];
-      var ry = y + 54 + i * 54;
+      var ry = y + top + i * step;
       ctx.fillStyle = '#fff7ea';
-      rr(ctx, x + 12, ry, w - 24, 46, 9); ctx.fill();
+      rr(ctx, x + 12, ry, w - 24, rowH, 9); ctx.fill();
       ctx.strokeStyle = 'rgba(190,150,126,0.28)';
       ctx.lineWidth = 1;
-      rr(ctx, x + 12.5, ry + 0.5, w - 25, 45, 9); ctx.stroke();
-      ell(ctx, x + 34, ry + 23, 17, 17, it.cat === 'food' ? '#fff0dc' : it.cat === 'drink' ? '#e8f6fd' : '#fbeaf0', null, 0);
-      drawItemIcon(it.icon, x + 34, ry + 23, 25);
-      textFit(it.name, x + 58, ry + 14, 140, 11.5, 9, '#5b4a42', 'left', 'bold');
-      textFit(itemEffectText(it), x + 58, ry + 29, 150, 8.2, 6.8, '#a37b67', 'left', 'normal');
-      text('x' + itemCount(it.id), x + w - 20, ry + 14, 8.2, '#ad8a74', 'right', 'bold');
-      panel(x + w - 78, ry + 11, 60, 25, 7, isPreferred(it) ? '#f6d58d' : '#fffdf7', '#c9a189', 'rgba(90,60,45,0.08)');
-      text(isPreferred(it) ? '使用★' : '使用', x + w - 48, ry + 23.5, 8.6, '#7a5a48', 'center', 'bold');
-      registerHit('invUse', x + w - 78, ry + 11, 60, 25, it.id);
+      rr(ctx, x + 12.5, ry + 0.5, w - 25, rowH - 1, 9); ctx.stroke();
+      var icx = x + (compact ? 29 : 34);
+      var icy = ry + (compact ? 19 : 23);
+      var ir = compact ? 13 : 17;
+      ell(ctx, icx, icy, ir, ir, it.cat === 'food' ? '#fff0dc' : it.cat === 'drink' ? '#e8f6fd' : '#fbeaf0', null, 0);
+      drawItemIcon(it.icon, icx, icy, compact ? 20 : 25);
+      textFit(it.name, x + (compact ? 48 : 58), ry + (compact ? 9 : 14), 120, compact ? 10 : 11.5, 8, '#5b4a42', 'left', 'bold');
+      textFit(itemEffectText(it), x + (compact ? 48 : 58), ry + (compact ? 23 : 29), 140, compact ? 7.4 : 8.2, 6.4, '#a37b67', 'left', 'normal');
+      text('x' + itemCount(it.id), x + w - 20, ry + (compact ? 9 : 14), 8, '#ad8a74', 'right', 'bold');
+      var bhh = compact ? 23 : 25;
+      panel(x + w - 78, ry + (compact ? 7 : 11), 60, bhh, 7, isPreferred(it) ? '#f6d58d' : '#fffdf7', '#c9a189', 'rgba(90,60,45,0.08)');
+      text(isPreferred(it) ? '使用★' : '使用', x + w - 48, ry + (compact ? 18.5 : 23.5), compact ? 8 : 8.6, '#7a5a48', 'center', 'bold');
+      registerHit('invUse', x + w - 78, ry + (compact ? 7 : 11), 60, bhh, it.id);
     }
-    panel(x + 86, y + h - 40, 132, 28, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
-    text('取消', x + 152, y + h - 26, 9.5, '#8c6b5a', 'center', 'bold');
-    registerHit('closeInventory', x + 86, y + h - 40, 132, 28);
+    panel(x + 86, y + h - 38, 132, 28, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('取消', x + 152, y + h - 24, 9.5, '#8c6b5a', 'center', 'bold');
+    registerHit('closeInventory', x + 86, y + h - 38, 132, 28);
+  }
+
+  function drawFurnitureOutline(def, f, selected) {
+    if (!selected) return;
+    var x = f.x, y = f.y;
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = 'rgba(214,143,99,0.95)';
+    ctx.lineWidth = 1.6;
+    rr(ctx, x - def.w / 2 - 5, y - def.h - 8, def.w + 10, def.h + 16, 7);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    panel(x - 30, y - def.h - 30, 60, 18, 6, '#fff7e9', '#d6a17f', 'rgba(90,60,45,0.10)');
+    textFit(def.name, x, y - def.h - 21, 54, 8, 7, '#7a5a48', 'center', 'bold');
+    ctx.restore();
+  }
+
+  function drawDecorateOverlay() {
+    var list = ownedFurnitureList();
+    var selected = selectedFurniture && profile.furniture[selectedFurniture] ? FURNITURE_BY_ID[selectedFurniture] : null;
+    var sf = selected ? profile.furniture[selectedFurniture] : null;
+    // top bar
+    panel(8, 0, 344, 42, 12, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.22)');
+    text('布置房间', 22, 18, 15, '#5b4a42', 'left', 'bold');
+    text('点家具选中，点地板移动', 22, 32, 7.2, '#a37b67', 'left', 'normal');
+    panel(272, 6, 68, 30, 8, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+    text('完成', 306, 21, 9.5, '#6d4f34', 'center', 'bold');
+    registerHit('decoDone', 272, 6, 68, 30);
+
+    // floor (before furniture so furniture wins)
+    var floorY = roomFloorY();
+    registerHit('decoFloor', 0, floorY + 8, VW, Math.max(20, VH - 126 - floorY));
+    list.forEach(function (entry) {
+      var d = entry.def, f = entry.f;
+      registerHit('decoFurniture', f.x - d.w / 2 - 4, f.y - d.h - 8, d.w + 8, d.h + 16, d.id);
+    });
+
+    // selection outline
+    if (selected && sf) drawFurnitureOutline(selected, sf, true);
+
+    // bottom panel
+    var py = VH - 124;
+    panel(8, py, 344, 116, 14, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.22)');
+    if (!list.length) {
+      text('还没有家具', 180, py + 26, 13, '#5b4a42', 'center', 'bold');
+      text('去商店的家具分区买一件吧。', 180, py + 45, 8.4, '#a37b67', 'center', 'normal');
+      drawDecoButton('去商店', 20, py + 66, 150, 34, 'decoShop', false);
+      drawDecoButton('完成', 190, py + 66, 150, 34, 'decoDone', true);
+      return;
+    }
+    if (!selected || !sf) {
+      text('点一件家具，选中后可以移动和换色。', 180, py + 28, 9.4, '#8c6b5a', 'center', 'bold');
+      drawDecoButton('去商店', 20, py + 68, 150, 34, 'decoShop', false);
+      drawDecoButton('完成', 190, py + 68, 150, 34, 'decoDone', true);
+      return;
+    }
+    // selected info
+    text(selected.name, 22, py + 22, 13, '#5b4a42', 'left', 'bold');
+    text('完好 ' + Math.round(100 - (sf.wear || 0)) + '%', 338, py + 22, 8.4, (sf.wear || 0) > 0 ? '#c06a62' : '#7dab8a', 'right', 'bold');
+    // colors
+    var colY = py + 39;
+    for (var ci = 0; ci < selected.colors.length; ci++) {
+      var col = selected.colors[ci];
+      var cx = 32 + ci * 34;
+      ell(ctx, cx, colY, 13, 13, col.main, ci === (sf.color || 0) ? '#6d5142' : '#d8c2ae', ci === (sf.color || 0) ? 2 : 1);
+      if (ci === (sf.color || 0)) {
+        ctx.strokeStyle = '#fffaf0';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, colY, 8.5, 0, TAU);
+        ctx.stroke();
+      }
+      registerHit('decoColor', cx - 14, colY - 14, 28, 28, ci);
+    }
+    text(selected.colors[clamp(sf.color || 0, 0, selected.colors.length - 1)].name, 138, colY, 8.2, '#a37b67', 'left', 'normal');
+    // buttons
+    var by = py + 72;
+    if (sf.wear > 0) {
+      drawDecoButton('修复 -8', 20, by, 96, 30, 'decoRepair', true);
+    } else {
+      panel(20, by, 96, 30, 8, '#f3ebdf', '#d8c7b7', 'rgba(90,60,45,0.06)');
+      text('状态很好', 68, by + 15, 8.4, '#b3a08e', 'center', 'normal');
+    }
+    drawDecoButton('去商店', 124, by, 96, 30, 'decoShop', false);
+    drawDecoButton('完成', 228, by, 116, 30, 'decoDone', true);
+    if (decoMsg && t < decoMsg.until) {
+      textFit(decoMsg.text, 180, py - 8, 310, 8.5, 7, decoMsg.good ? '#568a63' : '#b06068', 'center', 'bold');
+    }
+  }
+
+  function drawDecoButton(label, x, y, w, h, id, primary) {
+    panel(x, y, w, h, 8, primary ? '#f6d58d' : '#fff7e9', primary ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
+    text(label, x + w / 2, y + h / 2, 8.6, primary ? '#6d4f34' : '#8c6b5a', 'center', 'bold');
+    registerHit(id, x, y, w, h);
   }
 
   var ELEMENTS = [
@@ -4028,6 +5133,29 @@
     ['carrot', '胡萝卜'], ['sun', '太阳'], ['moon', '月亮'], ['book', '书'], ['star', '星星'],
     ['egg', '蛋'], ['rain', '雨'], ['tree', '树'], ['bird', '鸟'], ['house', '房子']
   ];
+  var ELEM_POETRY = [
+    ['床前明月光', '疑是地上霜'], ['白日依山尽', '黄河入海流'], ['春眠不觉晓', '处处闻啼鸟'],
+    ['锄禾日当午', '汗滴禾下土'], ['两个黄鹂鸣翠柳', '一行白鹭上青天'], ['接天莲叶无穷碧', '映日荷花别样红'],
+    ['停车坐爱枫林晚', '霜叶红于二月花'], ['独在异乡为异客', '每逢佳节倍思亲'], ['海上生明月', '天涯共此时'],
+    ['欲穷千里目', '更上一层楼'], ['谁言寸草心', '报得三春晖'], ['千山鸟飞绝', '万径人踪灭']
+  ];
+  var SUBJECT_META = [
+    { id: 'chinese', name: '语文', desc: '古诗文' },
+    { id: 'math', name: '数学', desc: '立体几何/向量' },
+    { id: 'english', name: '英语', desc: '翻译' },
+    { id: 'physics', name: '物理', desc: '力学/电磁' },
+    { id: 'chemistry', name: '化学', desc: '反应/结构' },
+    { id: 'biology', name: '生物', desc: '细胞/遗传' },
+    { id: 'politics', name: '政治', desc: '制度/哲学' },
+    { id: 'history', name: '历史', desc: '近现代史' },
+    { id: 'geography', name: '地理', desc: '自然/人文' }
+  ];
+  var QUIZ_DIFFS = [
+    { id: 'elementary', name: '小学', reward: 2, desc: '加减乘除 · 简单单词 · 古诗上下句', note: '答对 +2 金币' },
+    { id: 'middle', name: '初中', reward: 4, desc: '几何 · 方程 · 理化生 · 中等翻译 · 古诗文', note: '答对 +4 金币' },
+    { id: 'high', name: '高中', reward: 6, penalty: 3, desc: '9 选 6 · 高中全科 · 可以多选', note: '答对 +6 · 答错 -3' }
+  ];
+  var QUIZ_REWARD = { elementary: 2, middle: 4, high: 6 };
 
   function shuffleArr(arr) {
     for (var i = arr.length - 1; i > 0; i--) {
@@ -4046,165 +5174,531 @@
     shuffleArr(opts);
     return { options: opts, answer: opts.indexOf(correct) };
   }
-  function makeMathQuestion() {
-    var plus = Math.random() < 0.5;
-    var a, b, ans;
-    if (plus) {
+  function qChoice(subject, prompt, correct, wrongs) {
+    var made = optionsFor(correct, wrongs);
+    return { subject: subject, prompt: prompt, options: made.options, answer: [made.answer], multi: false };
+  }
+  function qMulti(subject, prompt, corrects, wrongs) {
+    var opts = shuffleArr(corrects.concat(wrongs));
+    var ans = corrects.map(function (c) { return opts.indexOf(c); }).sort(function (a, b) { return a - b; });
+    return { subject: subject, prompt: prompt, options: opts, answer: ans, multi: true };
+  }
+  function subjectName(id) {
+    var meta = SUBJECT_META.filter(function (s) { return s.id === id; })[0];
+    return meta ? meta.name : id;
+  }
+
+  function makeElementaryMath() {
+    var op = pick(['+', '-', '×', '÷']);
+    var a, b, ans, prompt;
+    if (op === '+') {
       a = randInt(3, 60);
       b = randInt(2, Math.min(40, 100 - a));
-      ans = a + b;
-    } else {
+      ans = a + b; prompt = a + ' + ' + b + ' = ？';
+    } else if (op === '-') {
       a = randInt(15, 99);
       b = randInt(1, a - 2);
-      ans = a - b;
+      ans = a - b; prompt = a + ' − ' + b + ' = ？';
+    } else if (op === '×') {
+      a = randInt(2, 9); b = randInt(2, 9);
+      ans = a * b; prompt = a + ' × ' + b + ' = ？';
+    } else {
+      b = randInt(2, 9); ans = randInt(2, 9);
+      a = b * ans; prompt = a + ' ÷ ' + b + ' = ？';
     }
-    var pool = [];
-    for (var i = 0; i < 24; i++) {
-      var d = ans + randInt(-12, 12);
-      if (d >= 0 && d <= 100) pool.push(d);
+    var wrongs = [];
+    while (wrongs.length < 3) {
+      var d = ans + randInt(-9, 9);
+      if (d >= 0 && d !== ans && wrongs.indexOf(String(d)) < 0) wrongs.push(String(d));
     }
-    var made = optionsFor(ans, pool);
-    return {
-      prompt: a + (plus ? ' + ' : ' − ') + b + ' = ？',
-      options: made.options.map(String),
-      answer: made.answer,
-      kind: '数学'
-    };
+    return qChoice('数学', prompt, String(ans), wrongs);
   }
-  function makeElementQuestion() {
-    var pair = pick(ELEMENTS);
-    var askName = Math.random() < 0.5;
-    var correct = askName ? pair[1] : pair[0];
-    var pool = ELEMENTS.filter(function (e) { return e !== pair; }).map(function (e) { return askName ? e[1] : e[0]; });
-    var made = optionsFor(correct, pool);
-    return {
-      prompt: askName ? '元素符号「' + pair[0] + '」对应哪种元素？' : '元素「' + pair[1] + '」的符号是？',
-      options: made.options,
-      answer: made.answer,
-      kind: '化学'
-    };
-  }
-  function makeEnglishQuestion() {
-    var pair = pick(WORDS);
+  function makeSimpleEnglish(pair) {
     var askChinese = Math.random() < 0.5;
     var correct = askChinese ? pair[1] : pair[0];
     var pool = WORDS.filter(function (w) { return w !== pair; }).map(function (w) { return askChinese ? w[1] : w[0]; });
-    var made = optionsFor(correct, pool);
-    return {
-      prompt: askChinese ? '英语单词「' + pair[0] + '」的意思是？' : '「' + pair[1] + '」的英语单词是？',
-      options: made.options,
-      answer: made.answer,
-      kind: '英语'
-    };
+    return qChoice('英语', askChinese ? '英语单词「' + pair[0] + '」的意思是？' : '「' + pair[1] + '」的英语单词是？', correct, pool);
   }
-  function makeQuiz() {
-    var types = shuffleArr(['math', 'math', 'math', 'element', 'element', 'element', 'english', 'english', 'english', 'english']);
-    return types.map(function (type) {
-      return type === 'math' ? makeMathQuestion() : type === 'element' ? makeElementQuestion() : makeEnglishQuestion();
+  function makeSimplePoetry(pair) {
+    var askNext = Math.random() < 0.5;
+    var correct = askNext ? pair[1] : pair[0];
+    var pool = [];
+    ELEM_POETRY.forEach(function (p) {
+      if (p === pair) return;
+      pool.push(askNext ? p[1] : p[0]);
+    });
+    return qChoice('语文', askNext ? '“' + pair[0] + '”的下一句是？' : '“' + pair[1] + '”的上一句是？', correct, pool);
+  }
+  function makeElementaryQuiz() {
+    var words = shuffleArr(WORDS.slice()).slice(0, 3);
+    var poems = shuffleArr(ELEM_POETRY.slice()).slice(0, 3);
+    var qs = [];
+    for (var i = 0; i < 4; i++) qs.push(makeElementaryMath());
+    words.forEach(function (w) { qs.push(makeSimpleEnglish(w)); });
+    poems.forEach(function (p) { qs.push(makeSimplePoetry(p)); });
+    return shuffleArr(qs);
+  }
+
+  function mq(cat, subject, prompt, correct, wrongs) {
+    return { cat: cat, subject: subject, prompt: prompt, correct: correct, wrongs: wrongs };
+  }
+  var MIDDLE_BANK = [
+    mq('geometry', '数学', '三角形的内角和是多少？', '180°', ['90°', '360°', '270°']),
+    mq('geometry', '数学', '直角三角形的一个锐角是 35°，另一个锐角是？', '55°', ['35°', '65°', '145°']),
+    mq('geometry', '数学', '半径为 5 的圆的面积是？', '25π', ['10π', '5π', '50π']),
+    mq('geometry', '数学', '长方形长 8 厘米、宽 5 厘米，面积是？', '40 平方厘米', ['26 平方厘米', '13 平方厘米', '80 平方厘米']),
+    mq('geometry', '数学', '直角三角形两条直角边为 3 和 4，斜边是？', '5', ['6', '7', '25']),
+    mq('equation', '数学', '方程 2x + 5 = 17 的解是？', 'x = 6', ['x = 5', 'x = 7', 'x = 11']),
+    mq('equation', '数学', '方程 3x − 7 = 2x + 1 的解是？', 'x = 8', ['x = 6', 'x = −8', 'x = 7']),
+    mq('equation', '数学', '方程 x² − 5x + 6 = 0 的两个根是？', '2 和 3', ['−2 和 −3', '1 和 6', '−1 和 −6']),
+    mq('equation', '数学', '方程组 x + y = 7，x − y = 1 的解是？', 'x = 4，y = 3', ['x = 3，y = 4', 'x = 5，y = 2', 'x = 6，y = 1']),
+    mq('equation', '数学', '方程 2(x − 1) = 8 的解是？', 'x = 5', ['x = 4', 'x = 3', 'x = 6']),
+    mq('english', '英语', '单词 environment 的意思是？', '环境', ['能源', '实验', '运动']),
+    mq('english', '英语', '单词 improve 的意思是？', '改善', ['发明', '邀请', '保护']),
+    mq('english', '英语', '单词 protect 的意思是？', '保护', ['污染', '准备', '提供']),
+    mq('english', '英语', '“Although it was raining, we still went out.” 的意思是？', '尽管下雨，我们仍然出去了', ['因为下雨，我们没出去', '雨一停我们就出去', '我们出去时没下雨']),
+    mq('english', '英语', '“He is interested in science.” 的意思是？', '他对科学感兴趣', ['他擅长科学', '他觉得科学很难', '他要学习科学']),
+    mq('chinese', '语文', '“会当凌绝顶”的下一句是？', '一览众山小', ['更上一层楼', '天生我材必有用', '直挂云帆济沧海']),
+    mq('chinese', '语文', '“山重水复疑无路”的下一句是？', '柳暗花明又一村', ['一览众山小', '长风破浪会有时', '化作春泥更护花']),
+    mq('chinese', '语文', '“长风破浪会有时”的下一句是？', '直挂云帆济沧海', ['一览众山小', '柳暗花明又一村', '更上一层楼']),
+    mq('chinese', '语文', '“先天下之忧而忧”的下一句是？', '后天下之乐而乐', ['不以物喜，不以己悲', '居庙堂之高则忧其民', '处江湖之远则忧其君']),
+    mq('chinese', '语文', '“学而不思则罔”的下一句是？', '思而不学则殆', ['温故而知新', '三人行必有我师', '有朋自远方来']),
+    mq('chinese', '语文', '《岳阳楼记》中表达作者政治抱负的句子是？', '先天下之忧而忧，后天下之乐而乐', ['不以物喜，不以己悲', '居庙堂之高则忧其民', '处江湖之远则忧其君']),
+    mq('chinese', '语文', '《论语》中强调学习与思考要结合的句子是？', '学而不思则罔，思而不学则殆', ['温故而知新，可以为师矣', '三人行，必有我师焉', '有朋自远方来，不亦乐乎']),
+    mq('physics', '物理', '物体在 20 秒内运动 100 米，平均速度是？', '5 m/s', ['2 m/s', '10 m/s', '20 m/s']),
+    mq('physics', '物理', '平面镜成像的特点是？', '正立、等大的虚像', ['倒立、等大的实像', '正立、放大的虚像', '倒立、缩小的实像']),
+    mq('physics', '物理', '质量 2 kg、体积 0.001 m³ 的物体密度是？', '2×10³ kg/m³', ['2×10² kg/m³', '2×10⁴ kg/m³', '2 kg/m³']),
+    mq('physics', '物理', '串联电路中各处的电流？', '处处相等', ['等于各支路电流之和', '与电阻成正比', '与电压成反比']),
+    mq('chemistry', '化学', '水的化学式是？', 'H₂O', ['CO₂', 'O₂', 'H₂']),
+    mq('chemistry', '化学', '氧气的化学式是？', 'O₂', ['O', 'O₃', 'H₂O']),
+    mq('chemistry', '化学', 'pH 小于 7 的溶液通常呈？', '酸性', ['碱性', '中性', '无法判断']),
+    mq('chemistry', '化学', '铁元素的符号是？', 'Fe', ['F', 'Ir', 'Ag']),
+    mq('biology', '生物', '细胞的控制中心是？', '细胞核', ['细胞质', '细胞膜', '液泡']),
+    mq('biology', '生物', '绿色植物进行光合作用的场所是？', '叶绿体', ['线粒体', '细胞核', '液泡']),
+    mq('biology', '生物', '人体最大的器官是？', '皮肤', ['肝脏', '肺', '心脏']),
+    mq('biology', '生物', '推动血液循环的器官是？', '心脏', ['肺', '肝脏', '肾脏'])
+  ];
+
+  function makeMiddleQuiz() {
+    var cats = ['geometry', 'equation', 'english', 'chinese', 'physics', 'chemistry', 'biology'];
+    var base = cats.map(function (cat) {
+      return pick(MIDDLE_BANK.filter(function (b) { return b.cat === cat; }));
+    });
+    var used = base.map(function (b) { return b.prompt; });
+    var rest = shuffleArr(MIDDLE_BANK.filter(function (b) { return used.indexOf(b.prompt) < 0; }));
+    var all = base.concat(rest.slice(0, 3));
+    shuffleArr(all);
+    return all.map(function (b) {
+      return qChoice(b.subject, b.prompt, b.correct, b.wrongs);
     });
   }
-  function startQuiz() {
+
+  function hq(subject, prompt, correct, wrongs) {
+    return { subject: subject, prompt: prompt, correct: correct, wrongs: wrongs };
+  }
+  function hm(subject, prompt, corrects, wrongs) {
+    return { subject: subject, prompt: prompt, corrects: corrects, wrongs: wrongs, multi: true };
+  }
+  var HIGH_BANKS = {
+    chinese: [
+      hq('chinese', '“人生自古谁无死”的下一句是？', '留取丹心照汗青', ['长风破浪会有时', '柳暗花明又一村', '一览众山小']),
+      hq('chinese', '“落霞与孤鹜齐飞”的下一句是？', '秋水共长天一色', ['白露横江，水光接天', '渺沧海之一粟', '金就砺则利']),
+      hq('chinese', '“故木受绳则直”的下一句是？', '金就砺则利', ['秋水共长天一色', '留取丹心照汗青', '渺沧海之一粟']),
+      hq('chinese', '“寄蜉蝣于天地”的下一句是？', '渺沧海之一粟', ['白露横江，水光接天', '金就砺则利', '留取丹心照汗青']),
+      hq('chinese', '《劝学》中强调坚持不懈的句子是？', '锲而不舍，金石可镂', ['青，取之于蓝，而青于蓝', '君子生非异也，善假于物也', '不积跬步，无以至千里']),
+      hq('chinese', '《赤壁赋》中描写江面白雾的句子是？', '白露横江，水光接天', ['清风徐来，水波不兴', '寄蜉蝣于天地', '哀吾生之须臾']),
+      hq('chinese', '“师者”的下一句是？', '所以传道受业解惑也', ['所以游目骋怀', '所以兴怀，其致一也', '所以然者何']),
+      hm('chinese', '下列作品属于唐宋八大家的是？', ['韩愈《师说》', '柳宗元《小石潭记》', '苏轼《赤壁赋》'], ['李白《静夜思》'])
+    ],
+    math: [
+      hq('math', '向量 a=(1,2,3)，b=(2,0,−1)，a·b 等于？', '−1', ['0', '1', '5']),
+      hq('math', '棱长为 2 的正方体，体对角线长是？', '2√3', ['2√2', '4', '√6']),
+      hq('math', '圆锥的体积公式是？', '1/3πr²h', ['πr²h', '1/2πr²h', '4/3πr³']),
+      hq('math', '向量 a=(1,1,0)，b=(0,1,1)，它们的夹角是？', '60°', ['30°', '45°', '90°']),
+      hq('math', '线面垂直的判定定理是？', '直线与平面内两条相交直线都垂直', ['直线与平面内一条直线垂直', '直线与平面内两条平行直线垂直', '直线与平面内无数条直线垂直']),
+      hm('math', '下列向量中与 a=(1,2,2) 共线的是？', ['(2,4,4)', '(−1,−2,−2)'], ['(1,2,3)', '(2,1,2)'])
+    ],
+    english: [
+      hq('english', 'sustainable development 的意思是？', '可持续发展', ['人工智能', '环境保护', '经济增长']),
+      hq('english', 'artificial intelligence 的意思是？', '人工智能', ['自动控制', '虚拟现实', '大数据']),
+      hq('english', '“Had it not been for your help, I would have failed.” 的意思是？', '要不是你的帮助，我就失败了', ['因为你的帮助，我成功了', '如果你帮助我，我就会失败', '即使没有你的帮助，我也不会失败']),
+      hq('english', '“Not until he left did he realize the importance of family.” 的意思是？', '直到离开，他才意识到家庭的重要性', ['他离开前就意识到家庭重要', '他离开后才忘记家庭', '他离开时家庭不重要']),
+      hq('english', '“The more you practice, the better you will become.” 的意思是？', '你练习得越多，就会变得越好', ['你练习得越少，就会变得越好', '你练习得越多，就会越累', '你越优秀，练习越少']),
+      hq('english', '“It is universally acknowledged that...” 的意思是？', '众所周知……', ['据推测……', '毫无疑问……', '据说……'])
+    ],
+    physics: [
+      hq('physics', '牛顿第二定律的表达式是？', 'F = ma', ['F = mv', 'F = ma²', 'F = m/a']),
+      hq('physics', '平抛运动在水平方向上的分运动是？', '匀速直线运动', ['自由落体运动', '匀加速直线运动', '匀速圆周运动']),
+      hq('physics', '电场强度的定义式是？', 'E = F/q', ['E = q/F', 'E = W/q', 'E = Uq']),
+      hq('physics', '机械能守恒的条件是？', '只有重力或弹力做功', ['有摩擦力做功', '有外力做功', '只有电场力做功']),
+      hq('physics', '波的波长、波速、频率的关系是？', 'λ = v/f', ['λ = f/v', 'λ = vf', 'λ = 1/f']),
+      hm('physics', '下列属于国际单位制基本单位的是？', ['米', '千克', '秒'], ['牛顿'])
+    ],
+    chemistry: [
+      hq('chemistry', '氧化还原反应中，化合价升高的元素被？', '氧化', ['还原', '中和', '沉淀']),
+      hq('chemistry', '18 g 水的物质的量是？', '1 mol', ['0.5 mol', '2 mol', '18 mol']),
+      hq('chemistry', 'pH = 3 的盐酸稀释 10 倍后，pH 约为？', '4', ['3', '5', '2']),
+      hq('chemistry', 'Ba²⁺ 与 SO₄²⁻ 在溶液中？', '不能大量共存', ['能大量共存', '生成气体', '发生氧化还原']),
+      hq('chemistry', '同周期元素从左到右，原子半径通常？', '逐渐减小', ['逐渐增大', '保持不变', '先增后减']),
+      hm('chemistry', '下列物质属于电解质的是？', ['NaCl', 'H₂SO₄', 'NaOH'], ['蔗糖'])
+    ],
+    biology: [
+      hq('biology', '光合作用光反应发生的场所是？', '类囊体薄膜', ['叶绿体基质', '线粒体', '细胞质基质']),
+      hq('biology', '有丝分裂后期，染色体数目？', '加倍', ['减半', '不变', '变为四倍']),
+      hq('biology', 'Aa × Aa 后代表现型的比例是？', '3∶1', ['1∶1', '9∶3∶3∶1', '1∶2∶1']),
+      hq('biology', '内环境的主要组成是？', '血浆、组织液、淋巴', ['细胞内液、组织液、淋巴', '血浆、消化液、尿液', '细胞内液、血浆、尿液']),
+      hq('biology', '兴奋在突触处的传递方向是？', '单向传递', ['双向传递', '不传递', '随机传递']),
+      hm('biology', '下列属于内环境组成的是？', ['血浆', '组织液', '淋巴'], ['细胞内液'])
+    ],
+    politics: [
+      hq('politics', '我国的根本政治制度是？', '人民代表大会制度', ['民族区域自治制度', '基层群众自治制度', '多党合作和政治协商制度']),
+      hq('politics', '辩证唯物主义认为，认识的基础是？', '实践', ['书本', '经验', '直觉']),
+      hq('politics', '价值规律的表现形式是？', '价格围绕价值上下波动', ['价格始终等于价值', '价格由供求决定', '价格由价值决定并保持不变']),
+      hq('politics', '中国特色社会主义最本质的特征是？', '中国共产党领导', ['共同富裕', '人民当家作主', '依法治国']),
+      hm('politics', '下列属于我国基本政治制度的是？', ['民族区域自治制度', '基层群众自治制度', '中国共产党领导的多党合作和政治协商制度'], ['人民代表大会制度'])
+    ],
+    history: [
+      hq('history', '辛亥革命爆发于哪一年？', '1911 年', ['1919 年', '1921 年', '1949 年']),
+      hq('history', '五四运动爆发于哪一年？', '1919 年', ['1911 年', '1921 年', '1937 年']),
+      hq('history', '中国共产党成立是哪一年？', '1921 年', ['1919 年', '1927 年', '1949 年']),
+      hq('history', '我国改革开放开始于哪一年？', '1978 年', ['1949 年', '1956 年', '1992 年']),
+      hm('history', '下列事件发生在 20 世纪 30 年代的是？', ['九一八事变', '西安事变', '七七事变'], ['五四运动'])
+    ],
+    geography: [
+      hq('geography', '地球自转的方向是？', '自西向东', ['自东向西', '自南向北', '自北向南']),
+      hq('geography', '我国最长的河流是？', '长江', ['黄河', '珠江', '黑龙江']),
+      hq('geography', '我国地势的总特征是？', '西高东低', ['东高西低', '南高北低', '北高南低']),
+      hq('geography', '板块交界地带容易发生？', '地震和火山', ['台风', '沙尘暴', '寒潮']),
+      hq('geography', '热带雨林气候的主要特点是？', '全年高温多雨', ['夏季高温多雨，冬季寒冷干燥', '全年温和湿润', '冬冷夏热，降水稀少']),
+      hm('geography', '下列属于可再生资源的是？', ['太阳能', '风能', '水能'], ['煤炭'])
+    ]
+  };
+
+  function highBankQuestion(item) {
+    var label = subjectName(item.subject);
+    if (item.multi) return qMulti(label, item.prompt, item.corrects, item.wrongs);
+    return qChoice(label, item.prompt, item.correct, item.wrongs);
+  }
+  function makeHighQuiz(subjects) {
+    var pools = subjects.map(function (id) { return shuffleArr((HIGH_BANKS[id] || []).slice()); });
+    var base = [];
+    pools.forEach(function (p) { if (p.length) base.push(p.shift()); });
+    var rest = [];
+    pools.forEach(function (p) { rest = rest.concat(p); });
+    rest = shuffleArr(rest);
+    var extras = [];
+    if (!base.some(function (b) { return b.multi; })) {
+      for (var mi = 0; mi < rest.length; mi++) {
+        if (rest[mi].multi) { extras.push(rest.splice(mi, 1)[0]); break; }
+      }
+    }
+    var guard = 0;
+    while (extras.length < 4 && rest.length && guard++ < 30) extras.push(rest.shift());
+    var all = shuffleArr(base.concat(extras));
+    return all.map(highBankQuestion);
+  }
+  function makeQuizFor(diff, subjects) {
+    if (diff === 'elementary') return makeElementaryQuiz();
+    if (diff === 'middle') return makeMiddleQuiz();
+    return makeHighQuiz(subjects || []);
+  }
+
+  function openQuizSetup() {
     if (!profile) return;
     helpOpen = false;
     shopOpen = false;
     inventoryKind = null;
+    decorateMode = false;
+    selectedFurniture = null;
     quizOpen = true;
-    quiz = { qs: makeQuiz(), i: 0, correct: 0, selected: null, feedbackUntil: 0, done: false };
+    quizStage = 'difficulty';
+    quizDifficulty = null;
+    quizSubjectPicks = [];
+    quiz = null;
     sfx.select();
   }
-  function answerQuiz(idx) {
-    if (!quizOpen || !quiz || quiz.done || quiz.selected != null) return;
+  function closeQuiz() {
+    quizOpen = false;
+    quiz = null;
+    quizStage = 'difficulty';
+    quizDifficulty = null;
+    quizSubjectPicks = [];
+    sfx.tap();
+  }
+  function chooseQuizDifficulty(id) {
+    if (id === 'high') {
+      quizDifficulty = 'high';
+      quizStage = 'subjects';
+      quizSubjectPicks = [];
+      sfx.tap();
+      return;
+    }
+    beginQuiz(id, []);
+  }
+  function toggleQuizSubject(id) {
+    var i = quizSubjectPicks.indexOf(id);
+    if (i >= 0) {
+      quizSubjectPicks.splice(i, 1);
+      sfx.tap();
+      return;
+    }
+    if (quizSubjectPicks.length >= 6) {
+      sfx.nope();
+      return;
+    }
+    quizSubjectPicks.push(id);
+    sfx.tap();
+  }
+  function beginQuiz(diff, subjects) {
+    if (!profile) return;
+    quizOpen = true;
+    quizDifficulty = diff;
+    quizStage = 'questions';
+    quiz = {
+      difficulty: diff,
+      subjects: subjects || [],
+      qs: makeQuizFor(diff, subjects),
+      i: 0,
+      correct: 0,
+      wrong: 0,
+      earned: 0,
+      penalty: 0,
+      chosen: [],
+      answered: false,
+      lastOk: false,
+      feedbackUntil: 0,
+      done: false
+    };
+    sfx.select();
+  }
+  function beginHighQuiz() {
+    if (quizSubjectPicks.length !== 6) return;
+    beginQuiz('high', quizSubjectPicks.slice());
+  }
+  function selectQuizOption(idx) {
+    if (!quizOpen || !quiz || quiz.done || quiz.answered) return;
     var q = quiz.qs[quiz.i];
-    var ok = idx === q.answer;
-    quiz.selected = idx;
+    if (!q || idx < 0 || idx >= q.options.length) return;
+    if (q.multi) {
+      var at = quiz.chosen.indexOf(idx);
+      if (at >= 0) quiz.chosen.splice(at, 1);
+      else quiz.chosen.push(idx);
+      sfx.tap();
+      return;
+    }
+    quiz.chosen = [idx];
+    submitQuizAnswer();
+  }
+  function submitQuizAnswer() {
+    if (!quizOpen || !quiz || quiz.done || quiz.answered) return;
+    var q = quiz.qs[quiz.i];
+    if (!q || !quiz.chosen.length) return;
+    var chosen = quiz.chosen.slice().sort(function (a, b) { return a - b; });
+    var answer = q.answer.slice().sort(function (a, b) { return a - b; });
+    var ok = chosen.length === answer.length && chosen.every(function (v, i) { return v === answer[i]; });
+    var reward = QUIZ_REWARD[quiz.difficulty] || 2;
+    quiz.answered = true;
+    quiz.lastOk = ok;
     if (ok) {
       quiz.correct++;
-      profile.coins = clamp((profile.coins || 0) + 2, 0, 99999);
-      saveNow();
+      profile.coins = clamp((profile.coins || 0) + reward, 0, 99999);
+      quiz.earned += reward;
       sfx.coin();
     } else {
+      quiz.wrong++;
+      if (quiz.difficulty === 'high') {
+        var penalty = Math.min(3, profile.coins || 0);
+        profile.coins -= penalty;
+        quiz.penalty += penalty;
+        quiz.earned -= penalty;
+      }
       sfx.nope();
     }
-    quiz.feedbackUntil = t + 1.25;
+    quiz.feedbackUntil = t + (q.multi ? 1.7 : 1.35);
+    saveNow();
+  }
+  function quizAgain() {
+    if (!quiz) return;
+    beginQuiz(quiz.difficulty, quiz.subjects);
+  }
+  function quizChange() {
+    openQuizSetup();
+  }
+  function quizToShop() {
+    closeQuiz();
+    openShop();
   }
 
-  function drawQuiz() {
+  function drawQuizDifficulty() {
     overlayBackdrop();
     var x = 12, y = 22, w = 336, h = VH - 44;
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    text('选择难度', x + 20, y + 27, 20, '#5b4a42', 'left', 'bold');
     drawCoinBadge(x + w - 104, y + 11, 92, 24);
-    if (quiz.done) {
-      text('完成啦！', x + w / 2, y + 56, 23, '#5b4a42', 'center', 'bold');
-      var earned = quiz.correct * 2;
-      text('答对 ' + quiz.correct + ' / 10 题', x + w / 2, y + 94, 14, '#8c6b5a', 'center', 'bold');
-      text('获得 ' + earned + ' 金币', x + w / 2, y + 124, 18, '#b5842f', 'center', 'bold');
-      text('金币可以直接在商店买东西。', x + w / 2, y + 152, 9, '#a37b67', 'center', 'normal');
-      drawIcon('coin', x + w / 2, y + 256, 58, null);
-      text('已存入金币钱包', x + w / 2, y + 294, 9, '#a37b67', 'center', 'bold');
-      var by = y + h - 112;
-      panel(x + 24, by, 90, 40, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
-      text('再来一套', x + 69, by + 20, 9.5, '#6d4f34', 'center', 'bold');
-      registerHit('quizAgain', x + 24, by, 90, 40);
-      panel(x + 123, by, 90, 40, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
-      text('去商店', x + 168, by + 20, 9.5, '#8c6b5a', 'center', 'bold');
-      registerHit('quizShop', x + 123, by, 90, 40);
-      panel(x + w - 114, by, 90, 40, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
-      text('回小屋', x + w - 69, by + 20, 9.5, '#8c6b5a', 'center', 'bold');
-      registerHit('closeQuiz', x + w - 114, by, 90, 40);
-      return;
+    text('答题前先选难度，答对才能拿到金币。', x + 20, y + 49, 8.2, '#a37b67', 'left', 'normal');
+    for (var i = 0; i < QUIZ_DIFFS.length; i++) {
+      var d = QUIZ_DIFFS[i];
+      var cy = y + 70 + i * 112;
+      panel(x + 16, cy, w - 32, 102, 12, i === 2 ? '#fff3e5' : '#fffaf0', i === 2 ? '#d79a6e' : '#c9a189', 'rgba(90,60,45,0.10)');
+      text(d.name, x + 30, cy + 24, 17, '#5b4a42', 'left', 'bold');
+      text(d.note, x + w - 30, cy + 22, 8.6, d.id === 'high' ? '#c06a62' : '#7dab8a', 'right', 'bold');
+      textFit(d.desc, x + 30, cy + 45, w - 60, 8.6, 7, '#a37b67', 'left', 'normal');
+      if (d.id === 'high') text('进入后先选 6 科，未选学科不出题。', x + 30, cy + 62, 7.6, '#b08a75', 'left', 'normal');
+      else text('共 10 题，全部为单选题。', x + 30, cy + 62, 7.6, '#b08a75', 'left', 'normal');
+      text(i === 2 ? '挑战' : '开始', x + w - 30, cy + 80, 9, '#8c6b5a', 'right', 'bold');
+      registerHit('quizDiff', x + 16, cy, w - 32, 102, d.id);
     }
+    var by = y + h - 48;
+    panel(x + 60, by, w - 120, 32, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('返回商店', x + w / 2, by + 16, 9.5, '#8c6b5a', 'center', 'bold');
+    registerHit('quizBackShop', x + 60, by, w - 120, 32);
+  }
+
+  function drawQuizSubjects() {
+    overlayBackdrop();
+    var x = 12, y = 22, w = 336, h = VH - 44;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    text('高中选科', x + 20, y + 26, 20, '#5b4a42', 'left', 'bold');
+    drawCoinBadge(x + w - 104, y + 11, 92, 24);
+    text('9 选 6 · 未选择的学科不会出题', x + 20, y + 48, 8.4, '#a37b67', 'left', 'normal');
+    text('已选 ' + quizSubjectPicks.length + ' / 6', x + w - 20, y + 48, 9, quizSubjectPicks.length === 6 ? '#568a63' : '#b5842f', 'right', 'bold');
+    var gridX = x + 16, gridY = y + 82, cw = 96, ch = 68, gapX = 8, gapY = 8;
+    for (var i = 0; i < SUBJECT_META.length; i++) {
+      var s = SUBJECT_META[i];
+      var col = i % 3, row = Math.floor(i / 3);
+      var sx = gridX + col * (cw + gapX);
+      var sy = gridY + row * (ch + gapY);
+      var sel = quizSubjectPicks.indexOf(s.id) >= 0;
+      panel(sx, sy, cw, ch, 10, sel ? '#fff1d6' : '#fffaf0', sel ? '#d79a6e' : '#c9a189', 'rgba(90,60,45,0.08)');
+      text(s.name, sx + 12, sy + 22, 13, '#5b4a42', 'left', 'bold');
+      text(s.desc, sx + 12, sy + 40, 7.6, '#a37b67', 'left', 'normal');
+      if (sel) {
+        ctx.fillStyle = '#b88d4e';
+        ell(ctx, sx + cw - 16, sy + 15, 8, 8, '#b88d4e', null, 0);
+        text('✓', sx + cw - 16, sy + 15, 9, '#fffaf0', 'center', 'bold');
+      }
+      registerHit('quizSubject', sx, sy, cw, ch, s.id);
+    }
+    var by = y + h - 48;
+    var can = quizSubjectPicks.length === 6;
+    panel(x + 20, by, w - 150, 34, 9, can ? '#f6d58d' : '#f1e8dc', can ? '#b88d4e' : '#cdbba9', 'rgba(90,60,45,0.08)');
+    text(can ? '开始高中答题' : '还差 ' + (6 - quizSubjectPicks.length) + ' 科', x + 20 + (w - 150) / 2, by + 17, 9.5, can ? '#6d4f34' : '#a38d7c', 'center', 'bold');
+    if (can) registerHit('quizHighStart', x + 20, by, w - 150, 34);
+    panel(x + w - 118, by, 102, 34, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('换难度', x + w - 67, by + 17, 9, '#8c6b5a', 'center', 'bold');
+    registerHit('quizBackDiff', x + w - 118, by, 102, 34);
+  }
+
+  function drawQuizQuestion() {
     var q = quiz.qs[quiz.i];
+    var x = 12, y = 22, w = 336, h = VH - 44;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    drawCoinBadge(x + w - 104, y + 11, 92, 24);
     text('赚钱小课堂', x + 20, y + 24, 18, '#5b4a42', 'left', 'bold');
-    text('第 ' + (quiz.i + 1) + ' / 10 题 · 答对 ' + quiz.correct, x + 20, y + 47, 9.2, '#a37b67', 'left', 'bold');
-    // progress
+    var diffName = quiz.difficulty === 'high' ? '高中' : quiz.difficulty === 'middle' ? '初中' : '小学';
+    text(diffName + ' · 第 ' + (quiz.i + 1) + ' / 10 题 · 答对 ' + quiz.correct, x + 20, y + 47, 8.8, '#a37b67', 'left', 'bold');
     var pw = w - 40;
     ctx.fillStyle = '#efe3d6';
     rr(ctx, x + 20, y + 57, pw, 7, 4); ctx.fill();
     ctx.fillStyle = '#ef9fae';
-    rr(ctx, x + 20, y + 57, pw * ((quiz.i + (quiz.selected != null ? 1 : 0)) / 10), 7, 4); ctx.fill();
-    // question card
+    rr(ctx, x + 20, y + 57, pw * ((quiz.i + (quiz.answered ? 1 : 0)) / 10), 7, 4); ctx.fill();
     var qy = y + 80;
     panel(x + 16, qy, w - 32, 82, 12, '#fff5e8', '#e0c2ab', 'rgba(90,60,45,0.08)');
-    text(q.kind, x + 28, qy + 15, 8, '#c08b6e', 'left', 'bold');
-    var lines = wrapText(q.prompt, w - 60, 12, 'bold');
+    text(q.subject + (q.multi ? ' · 多选题' : ''), x + 28, qy + 15, 8, q.multi ? '#b5842f' : '#c08b6e', 'left', 'bold');
+    var lines = wrapText(q.prompt, w - 60, 11.5, 'bold');
     for (var i = 0; i < lines.length; i++) {
-      text(lines[i], x + w / 2, qy + 40 + i * 18, 12, '#5b4a42', 'center', 'bold');
+      text(lines[i], x + w / 2, qy + 40 + i * 17, 11.5, '#5b4a42', 'center', 'bold');
     }
     var oy = qy + 96;
     var ow = (w - 52) / 2;
-    for (var k = 0; k < 4; k++) {
+    for (var k = 0; k < q.options.length && k < 4; k++) {
       var ox = x + 18 + (k % 2) * (ow + 8);
       var yy = oy + Math.floor(k / 2) * 58;
-      var correct = k === q.answer;
-      var chosen = quiz.selected === k;
+      var isCorrect = q.answer.indexOf(k) >= 0;
+      var chosen = quiz.chosen.indexOf(k) >= 0;
       var fill = '#fffdf8';
       var border = '#d7b9a5';
       var col = '#5b4a42';
-      if (quiz.selected != null) {
-        if (correct) { fill = '#e8f6ea'; border = '#78ad83'; col = '#3e7250'; }
+      if (quiz.answered) {
+        if (isCorrect) { fill = '#e8f6ea'; border = '#78ad83'; col = '#3e7250'; }
         else if (chosen) { fill = '#fff0ee'; border = '#d58b8b'; col = '#a34f58'; }
+      } else if (chosen) {
+        fill = '#fff2d8'; border = '#c79a53'; col = '#6d4f34';
       }
       panel(ox, yy, ow, 48, 10, fill, border, 'rgba(90,60,45,0.08)');
-      textFit(String(q.options[k]), ox + ow / 2, yy + 24, ow - 14, 12.5, 9, col, 'center', 'bold');
-      if (quiz.selected == null) registerHit('quizAnswer', ox, yy, ow, 48, k);
+      text('ABCD'[k], ox + 10, yy + 11, 7.5, '#b08a75', 'left', 'bold');
+      textFit(String(q.options[k]), ox + ow / 2, yy + 25, ow - 22, 11.5, 8.3, col, 'center', 'bold');
+      if (chosen && !quiz.answered) {
+        ctx.fillStyle = '#b88d4e';
+        ell(ctx, ox + ow - 12, yy + 12, 7, 7, '#b88d4e', null, 0);
+        text('✓', ox + ow - 12, yy + 12, 8, '#fffaf0', 'center', 'bold');
+      }
+      if (!quiz.answered) registerHit('quizOption', ox, yy, ow, 48, k);
     }
-    var fy = oy + 124;
-    if (quiz.selected != null) {
-      var good = quiz.selected === q.answer;
-      text(good ? '答对啦！+2 金币' : '答错了，正确答案是：' + q.options[q.answer], x + w / 2, fy, 10.5, good ? '#4e8a5f' : '#b06068', 'center', 'bold');
+    if (q.multi && !quiz.answered) {
+      var canSubmit = quiz.chosen.length > 0;
+      panel(x + w / 2 - 62, oy + 116, 124, 30, 8, canSubmit ? '#f6d58d' : '#f1e8dc', canSubmit ? '#b88d4e' : '#cdbba9', 'rgba(90,60,45,0.08)');
+      text('提交答案', x + w / 2, oy + 131, 9.2, canSubmit ? '#6d4f34' : '#a38d7c', 'center', 'bold');
+      if (canSubmit) registerHit('quizSubmit', x + w / 2 - 62, oy + 116, 124, 30);
+    }
+    var fy = q.multi ? oy + 158 : oy + 124;
+    if (quiz.answered) {
+      var reward = QUIZ_REWARD[quiz.difficulty] || 2;
+      if (quiz.lastOk) {
+        text('答对啦！+' + reward + ' 金币', x + w / 2, fy, 10.5, '#4e8a5f', 'center', 'bold');
+      } else if (quiz.difficulty === 'high') {
+        text('答错了，扣除 3 金币', x + w / 2, fy, 10.5, '#b06068', 'center', 'bold');
+      } else {
+        text('答错了，正确答案已标出', x + w / 2, fy, 10.5, '#b06068', 'center', 'bold');
+      }
+      var letters = q.answer.map(function (a) { return 'ABCD'[a]; }).join('、');
+      text('正确答案：' + letters, x + w / 2, fy + 16, 8.5, '#a37b67', 'center', 'normal');
     } else {
-      text('答对一题 +2 金币', x + w / 2, fy, 9, '#b08a75', 'center', 'normal');
-    }
-    var tipY = y + 350;
-    if (tipY < y + h - 70) {
-      panel(x + 36, tipY, w - 72, 70, 12, '#fff5dc', '#e0c48f', 'rgba(90,60,45,0.08)');
-      drawIcon('coin', x + 60, tipY + 24, 19, null);
-      text('答完 10 题最多可得 20 金币', x + 78, tipY + 21, 9, '#7a5a40', 'left', 'bold');
-      text('答错也没关系，会显示正确答案。', x + 78, tipY + 39, 8.2, '#a37b67', 'left', 'normal');
+      var hint = quiz.difficulty === 'high' ? '答对 +6 · 答错 -3 金币' : '答对 +' + (QUIZ_REWARD[quiz.difficulty] || 2) + ' 金币';
+      text(hint, x + w / 2, fy, 9, '#b08a75', 'center', 'normal');
+      if (q.multi) text('多选题：选好后提交', x + w / 2, fy + 15, 8, '#b08a75', 'center', 'normal');
     }
     panel(x + 20, y + h - 44, w - 40, 28, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
     text('先回小屋', x + w / 2, y + h - 30, 9, '#8c6b5a', 'center', 'bold');
     registerHit('closeQuiz', x + 20, y + h - 44, w - 40, 28);
+  }
+
+  function drawQuizSummary() {
+    var x = 12, y = 22, w = 336, h = VH - 44;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    drawCoinBadge(x + w - 104, y + 11, 92, 24);
+    var diffName = quiz.difficulty === 'high' ? '高中' : quiz.difficulty === 'middle' ? '初中' : '小学';
+    text('完成啦！', x + w / 2, y + 54, 23, '#5b4a42', 'center', 'bold');
+    text(diffName + '难度 · 共 10 题', x + w / 2, y + 82, 9.5, '#a37b67', 'center', 'normal');
+    if (quiz.difficulty === 'high') {
+      text('答对 ' + quiz.correct + ' 题 · 答错 ' + quiz.wrong + ' 题', x + w / 2, y + 112, 12, '#8c6b5a', 'center', 'bold');
+      text('答对 +' + (quiz.correct * 6) + ' · 答错 -' + quiz.penalty, x + w / 2, y + 137, 10, '#b5842f', 'center', 'bold');
+      text('净收益 ' + (quiz.earned >= 0 ? '+' : '') + quiz.earned + ' 金币', x + w / 2, y + 162, 16, quiz.earned >= 0 ? '#b5842f' : '#b06068', 'center', 'bold');
+    } else {
+      text('答对 ' + quiz.correct + ' / 10 题', x + w / 2, y + 116, 14, '#8c6b5a', 'center', 'bold');
+      text('获得 ' + quiz.earned + ' 金币', x + w / 2, y + 144, 18, '#b5842f', 'center', 'bold');
+    }
+    drawIcon('coin', x + w / 2, y + 246, 54, null);
+    text('金币已存入钱包', x + w / 2, y + 282, 8.8, '#a37b67', 'center', 'bold');
+    var by = y + h - 104;
+    var bw = (w - 56) / 3;
+    panel(x + 16, by, bw, 38, 9, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+    text('再来一套', x + 16 + bw / 2, by + 19, 8.8, '#6d4f34', 'center', 'bold');
+    registerHit('quizAgain', x + 16, by, bw, 38);
+    panel(x + 24 + bw, by, bw, 38, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+    text('换难度', x + 24 + bw + bw / 2, by + 19, 8.8, '#8c6b5a', 'center', 'bold');
+    registerHit('quizChange', x + 24 + bw, by, bw, 38);
+    panel(x + 32 + bw * 2, by, bw, 38, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+    text('回小屋', x + 32 + bw * 2 + bw / 2, by + 19, 8.8, '#8c6b5a', 'center', 'bold');
+    registerHit('closeQuiz', x + 32 + bw * 2, by, bw, 38);
+  }
+
+  function drawQuiz() {
+    if (quizStage === 'difficulty') { drawQuizDifficulty(); return; }
+    if (quizStage === 'subjects') { drawQuizSubjects(); return; }
+    if (!quiz) return;
+    if (quiz.done) { drawQuizSummary(); return; }
+    drawQuizQuestion();
   }
 
   /* ---------------------------------------------------------------- overlay */
@@ -4229,7 +5723,10 @@
       drawTitle();
     }
     if (phase !== 'confirm') hideNameInput();
-    if (helpOpen) {
+    if (decorateMode) {
+      hitAreas.length = 0;
+      drawDecorateOverlay();
+    } else if (helpOpen) {
       hitAreas.length = 0;
       drawHelp();
     } else if (shopOpen) {
@@ -4291,10 +5788,13 @@
         hunger: Math.round(s.hunger * 10) / 10,
         thirst: Math.round(s.thirst * 10) / 10,
         mood: Math.round(s.mood * 10) / 10,
-        clean: Math.round(s.clean * 10) / 10
+        clean: Math.round(s.clean * 10) / 10,
+        health: Math.round(s.health * 10) / 10
       },
+      version: '1.3',
       coins: profile ? profile.coins : 0,
       inventory: profile ? profile.inventory : {},
+      furnitureCount: profile && profile.furniture ? Object.keys(profile.furniture).length : 0,
       overlay: helpOpen ? 'help' : shopOpen ? 'shop' : quizOpen ? 'quiz' : inventoryKind ? 'inventory' : null,
       helpOpen: helpOpen,
       storageOK: storageOK,
@@ -4379,7 +5879,7 @@
     }
     shown = {
       hunger: profile.stats.hunger, thirst: profile.stats.thirst,
-      mood: profile.stats.mood, clean: profile.stats.clean
+      mood: profile.stats.mood, clean: profile.stats.clean, health: profile.stats.health
     };
     phase = 'home';
     if (gapSec > 90) {
