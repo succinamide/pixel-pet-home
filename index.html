@@ -125,7 +125,11 @@
       { id: 'poodle', name: '泰迪狗', petName: '泰迪', trait: '聪明又爱撒娇', note: '会假装听不懂，其实全都明白。',
         p: { body: '#c08a62', shade: '#a06b45', belly: '#e3b58d', inner: '#d9a397', nose: '#4e352e', eye: '#4b3229', outline: '#4c352b', accent: '#7fb4d8', ear: '#a06b45', dark: false, curly: true } },
       { id: 'bichon', name: '比熊', petName: '比熊', trait: '棉花糖小可爱', note: '最喜欢被揉成一朵云。',
-        p: { body: '#fbf6ec', shade: '#e6dccf', belly: '#fffdf8', inner: '#f2c6ce', nose: '#6b4a42', eye: '#54413a', outline: '#5a4a41', accent: '#8ebbe0', ear: '#eee4d8', dark: false, curly: true } }
+        p: { body: '#fbf6ec', shade: '#e6dccf', belly: '#fffdf8', inner: '#f2c6ce', nose: '#6b4a42', eye: '#54413a', outline: '#5a4a41', accent: '#8ebbe0', ear: '#eee4d8', dark: false, curly: true } },
+      { id: 'chihuahua', name: '吉娃娃', petName: '奇奇', trait: '小小只的大勇敢', note: '个头最小，叫声却最理直气壮。',
+        p: { body: '#d7a26c', shade: '#b78250', belly: '#f7e4c8', inner: '#e8b1a8', nose: '#4e352e', eye: '#3d2b23', outline: '#4c352b', accent: '#f0c86a', ear: '#c28c55', dark: false, bigEars: true } },
+      { id: 'husky', name: '哈士奇', petName: '二哈', trait: '拆家小能手', note: '摸它的时候，它会回你一句「欧呦？」',
+        p: { body: '#7c828c', shade: '#5e6570', belly: '#f6f4ef', inner: '#e7b1a8', nose: '#3f3f46', eye: '#7fb7d9', outline: '#3f434b', accent: '#7fb4d8', ear: '#5e6570', dark: true, mask: '#f7f4ee' } }
     ],
     rabbit: [
       { id: 'white', name: '白兔', petName: '白团', trait: '软软的小团子', note: '安静地待在你脚边。',
@@ -362,7 +366,13 @@
   var storageOK = true;
   var profile = null;
   var phase = 'title'; // title | species | breed | confirm | home
-  var sel = { species: 'cat', breed: 'white', name: '小白', room: 'pink' };
+  var sel = { species: 'cat', breed: 'white', name: '小白', room: 'pink', gender: 'random', newRoom: false, price: 0 };
+  var breedPage = 0;
+  var roomListOpen = false;
+  var roomPage = 0;
+  var roomBreedMode = false;
+  var breedSel = [];
+  var roomMsg = null;
   var hitAreas = [];
   var helpOpen = false;
   var shopOpen = false;
@@ -379,6 +389,7 @@
   var decorateMode = false;
   var selectedFurniture = null;
   var decoMsg = null;
+  var decoDrag = null;
   var nextScratchAt = 25;
   var lastScratchAt = -99;
   var lastScoldAt = -99;
@@ -386,6 +397,7 @@
   var nextPeeAt = 30;
   var wasteDecayTimer = 8;
   var recentIntake = [];
+  var recentMeds = [];
   var resetArmedUntil = 0;
   var toast = null;
   var awayInfo = null;
@@ -475,13 +487,14 @@
     nameInput.style.padding = '0 ' + Math.max(7, Math.round(9 * sx)) + 'px';
   }
 
-  function newProfile(sp, breedId, petName, roomId) {
+  function newProfile(sp, breedId, petName, roomId, gender) {
     var breed = findBreed(sp, breedId);
     return {
       v: 1,
       species: sp,
       breed: breed.id,
       name: petName || breed.petName,
+      gender: gender === 'female' ? 'female' : 'male',
       room: ROOM_STYLES[roomId] ? roomId : 'pink',
       stats: {
         hunger: clamp(R.startHunger, 0, 100),
@@ -498,7 +511,15 @@
       inventory: { dry: 1, water: 1, ball: 1 },
       furniture: {},
       waste: [],
-      version: '1.3',
+      quizSeen: {},
+      rooms: [],
+      activeRoom: 0,
+      roomKey: 'r1',
+      roomPurchases: 0,
+      breeding: null,
+      roomOrigin: 'adopt',
+      petCreated: Date.now(),
+      version: '1.5',
       pet: { x: 180, y: defaultPetY(), facing: 'front' }
     };
   }
@@ -526,7 +547,8 @@
     } else {
       p.inventory = { dry: 1, water: 1, ball: 1 };
     }
-    p.version = '1.3';
+    p.version = '1.5';
+    p.gender = p.gender === 'female' ? 'female' : 'male';
     if (p.furniture && typeof p.furniture === 'object') {
       var furn = {};
       for (var fid in p.furniture) {
@@ -558,6 +580,18 @@
     } else {
       p.waste = [];
     }
+    if (p.quizSeen && typeof p.quizSeen === 'object') {
+      var seen = {};
+      var seenCount = 0;
+      for (var qid in p.quizSeen) {
+        if (!p.quizSeen[qid] || seenCount >= 3000) continue;
+        seen[qid] = true;
+        seenCount++;
+      }
+      p.quizSeen = seen;
+    } else {
+      p.quizSeen = {};
+    }
     if (p.pet && typeof p.pet === 'object') {
       p.pet = {
         x: clamp(Number(p.pet.x) || 180, 62, 298),
@@ -578,8 +612,327 @@
     p.lastSeen = Number(p.lastSeen) || Date.now();
     p.totalCare = Math.max(0, Math.floor(Number(p.totalCare) || 0));
     p.sound = p.sound !== false;
+    p.roomPurchases = clamp(Math.floor(Number(p.roomPurchases) || 0), 0, 30);
+    p.activeRoom = Math.max(0, Math.floor(Number(p.activeRoom) || 0));
+    var validRooms = [];
+    if (Array.isArray(p.rooms)) {
+      p.rooms.forEach(function (r) {
+        var nr = normalizeRoom(r);
+        if (nr) validRooms.push(nr);
+      });
+    }
+    p.rooms = validRooms;
+    if (!p.rooms.length) p.rooms.push(snapshotFromProfile(p));
+    if (p.activeRoom >= p.rooms.length) p.activeRoom = p.rooms.length - 1;
+    var activeSnap = p.rooms[p.activeRoom];
+    if (activeSnap) {
+      p.roomKey = activeSnap.id;
+      p.roomOrigin = activeSnap.origin || 'adopt';
+      p.petCreated = activeSnap.petCreated || activeSnap.created || Date.now();
+    }
+    p.rooms[p.activeRoom] = snapshotFromProfile(p);
+    p.roomKey = p.rooms[p.activeRoom].id;
+    if (p.breeding && typeof p.breeding === 'object') {
+      var br = p.breeding;
+      var ba = String(br.a || '');
+      var bb = String(br.b || '');
+      var roomIds = p.rooms.map(function (r) { return r.id; });
+      if (ba && bb && ba !== bb && roomIds.indexOf(ba) >= 0 && roomIds.indexOf(bb) >= 0) {
+        p.breeding = {
+          a: ba,
+          b: bb,
+          startedAt: Number(br.startedAt) || Date.now(),
+          dueAt: Number(br.dueAt) || (Date.now() + 2 * 24 * 3600 * 1000)
+        };
+      } else {
+        p.breeding = null;
+      }
+    } else {
+      p.breeding = null;
+    }
     if (!p.v) p.v = 1;
     return p;
+  }
+
+  function normalizeRoom(r) {
+    if (!r || typeof r !== 'object') return null;
+    var sp = SPECIES.indexOf(r.species) >= 0 ? r.species : 'cat';
+    var breed = findBreed(sp, r.breed);
+    var stats = {};
+    ['hunger', 'thirst', 'mood', 'clean'].forEach(function (k) {
+      var n = Number(r.stats && r.stats[k]);
+      stats[k] = isFinite(n) ? clamp(n, 0, 100) : 70;
+    });
+    var rh = Number(r.stats && r.stats.health);
+    stats.health = isFinite(rh) ? clamp(rh, 0, 100) : 90;
+    var furn = {};
+    if (r.furniture && typeof r.furniture === 'object') {
+      for (var fid in r.furniture) {
+        if (!FURNITURE_BY_ID[fid]) continue;
+        var fv = r.furniture[fid];
+        if (!fv || typeof fv !== 'object') continue;
+        furn[fid] = {
+          x: clamp(Number(fv.x) || 180, 24, VW - 24),
+          y: clamp(Number(fv.y) || (VH - 220), roomFloorY() + 20, VH - 160),
+          color: clamp(Math.floor(Number(fv.color) || 0), 0, FURNITURE_BY_ID[fid].colors.length - 1),
+          wear: clamp(Number(fv.wear) || 0, 0, 100),
+          litter: clamp(Math.floor(Number(fv.litter) || 0), 0, 5)
+        };
+      }
+    }
+    var waste = [];
+    if (Array.isArray(r.waste)) {
+      waste = r.waste.map(function (w) {
+        if (!w || (w.type !== 'poop' && w.type !== 'loose' && w.type !== 'pee')) return null;
+        return {
+          id: String(w.id || ('w' + Date.now() + Math.floor(Math.random() * 1000))),
+          type: w.type,
+          x: clamp(Number(w.x) || 180, 30, VW - 30),
+          y: clamp(Number(w.y) || (VH - 200), roomFloorY() + 30, VH - 160)
+        };
+      }).filter(Boolean).slice(0, 12);
+    }
+    var pet = r.pet && typeof r.pet === 'object' ? r.pet : {};
+    return {
+      id: String(r.id || ('r' + Date.now() + Math.floor(Math.random() * 1000))),
+      origin: r.origin === 'baby' ? 'baby' : 'adopt',
+      species: sp,
+      breed: breed.id,
+      name: (typeof r.name === 'string' && r.name.trim()) ? r.name.trim().slice(0, 8) : breed.petName,
+      gender: r.gender === 'female' ? 'female' : 'male',
+      room: ROOM_STYLES[r.room] ? r.room : 'pink',
+      stats: stats,
+      furniture: furn,
+      waste: waste,
+      pet: {
+        x: clamp(Number(pet.x) || 180, 62, 298),
+        y: clamp(Number(pet.y) || defaultPetY(), 300, 820),
+        facing: (pet.facing === 'left' || pet.facing === 'right') ? pet.facing : 'front'
+      },
+      created: Number(r.created) || Date.now(),
+      petCreated: Number(r.petCreated) || Number(r.created) || Date.now()
+    };
+  }
+
+  function snapshotFromProfile(p) {
+    return {
+      id: String(p.roomKey || ('r' + Date.now() + Math.floor(Math.random() * 1000))),
+      origin: p.roomOrigin === 'baby' ? 'baby' : 'adopt',
+      species: p.species,
+      breed: p.breed,
+      name: p.name,
+      gender: p.gender === 'female' ? 'female' : 'male',
+      room: p.room,
+      stats: {
+        hunger: p.stats.hunger, thirst: p.stats.thirst, mood: p.stats.mood,
+        clean: p.stats.clean, health: p.stats.health
+      },
+      furniture: JSON.parse(JSON.stringify(p.furniture || {})),
+      waste: JSON.parse(JSON.stringify(p.waste || [])),
+      pet: { x: p.pet ? p.pet.x : 180, y: p.pet ? p.pet.y : defaultPetY(), facing: p.pet ? p.pet.facing : 'front' },
+      created: p.created || Date.now(),
+      petCreated: p.petCreated || p.created || Date.now()
+    };
+  }
+
+  function ensureRoomModel(p) {
+    if (!p) return;
+    if (!Array.isArray(p.rooms)) p.rooms = [];
+    if (!p.rooms.length) p.rooms.push(snapshotFromProfile(p));
+    if (p.activeRoom == null || p.activeRoom < 0 || p.activeRoom >= p.rooms.length) p.activeRoom = 0;
+    p.roomKey = p.rooms[p.activeRoom].id;
+    if (p.roomPurchases == null) p.roomPurchases = Math.max(0, p.rooms.length - 1);
+  }
+
+  function roomPrice() {
+    if (!profile) return 100;
+    var n = Math.max(0, Math.floor(Number(profile.roomPurchases) || 0));
+    return Math.min(99999, 100 * Math.pow(2, n));
+  }
+
+  function syncActiveRoom() {
+    if (!profile) return;
+    if (!Array.isArray(profile.rooms) || !profile.rooms.length) ensureRoomModel(profile);
+    if (profile.activeRoom == null || profile.activeRoom < 0 || profile.activeRoom >= profile.rooms.length) {
+      profile.activeRoom = 0;
+    }
+    var snap = snapshotFromProfile(profile);
+    profile.rooms[profile.activeRoom] = snap;
+    profile.roomKey = snap.id;
+  }
+
+  function loadRoomIntoActive(index) {
+    if (!profile || !profile.rooms || !profile.rooms[index]) return false;
+    var r = profile.rooms[index];
+    profile.activeRoom = index;
+    profile.roomKey = r.id;
+    profile.roomOrigin = r.origin;
+    profile.petCreated = r.petCreated;
+    profile.species = r.species;
+    profile.breed = r.breed;
+    profile.name = r.name;
+    profile.gender = r.gender;
+    profile.room = r.room;
+    profile.stats = { hunger: r.stats.hunger, thirst: r.stats.thirst, mood: r.stats.mood, clean: r.stats.clean, health: r.stats.health };
+    profile.furniture = JSON.parse(JSON.stringify(r.furniture || {}));
+    profile.waste = JSON.parse(JSON.stringify(r.waste || []));
+    profile.pet = { x: r.pet.x, y: r.pet.y, facing: r.pet.facing };
+    resetPetState();
+    petState.x = r.pet.x;
+    petState.y = r.pet.y;
+    petState.facing = r.pet.facing;
+    petState.mode = 'idle';
+    petState.pose = 'stand';
+    actionFx = null;
+    particles.length = 0;
+    floaters.length = 0;
+    selectedFurniture = null;
+    decoDrag = null;
+    recentIntake = [];
+    recentMeds = [];
+    nextPoopAt = t + 26;
+    nextPeeAt = t + 30;
+    wasteDecayTimer = 8;
+    shown = {
+      hunger: profile.stats.hunger, thirst: profile.stats.thirst, mood: profile.stats.mood,
+      clean: profile.stats.clean, health: profile.stats.health
+    };
+    return true;
+  }
+
+  function switchRoom(index) {
+    if (!profile || !profile.rooms || !profile.rooms[index] || index === profile.activeRoom) return false;
+    syncActiveRoom();
+    loadRoomIntoActive(index);
+    saveNow();
+    sfx.select();
+    return true;
+  }
+
+  function getRoomById(id) {
+    if (!profile || !profile.rooms) return null;
+    for (var i = 0; i < profile.rooms.length; i++) if (profile.rooms[i].id === id) return profile.rooms[i];
+    return null;
+  }
+
+  function roomIndexById(id) {
+    if (!profile || !profile.rooms) return -1;
+    for (var i = 0; i < profile.rooms.length; i++) if (profile.rooms[i].id === id) return i;
+    return -1;
+  }
+
+  function openRoomList() {
+    if (!profile) return;
+    syncActiveRoom();
+    roomListOpen = true;
+    roomPage = Math.floor((profile.activeRoom || 0) / 4);
+    roomBreedMode = false;
+    breedSel = [];
+    roomMsg = null;
+    sfx.tap();
+  }
+
+  function breedingReady() {
+    return !!(profile && profile.breeding && Date.now() >= profile.breeding.dueAt);
+  }
+
+  function breedingParents() {
+    if (!profile || !profile.breeding) return null;
+    var a = getRoomById(profile.breeding.a);
+    var b = getRoomById(profile.breeding.b);
+    if (!a || !b) return null;
+    return { a: a, b: b };
+  }
+
+  function startBreeding() {
+    if (!profile || profile.breeding || breedSel.length !== 2) return;
+    syncActiveRoom();
+    var a = getRoomById(breedSel[0]);
+    var b = getRoomById(breedSel[1]);
+    if (!a || !b || a.id === b.id) return;
+    if (a.gender === b.gender) {
+      roomMsg = { text: '需要一公一母两只异性宠物。', until: t + 2.4 };
+      sfx.nope();
+      return;
+    }
+    var now = Date.now();
+    profile.breeding = {
+      a: a.id,
+      b: b.id,
+      startedAt: now,
+      dueAt: now + 2 * 24 * 3600 * 1000
+    };
+    roomBreedMode = false;
+    breedSel = [];
+    roomMsg = { text: '已经开始繁殖，现实时间 2 天后会出生。', until: t + 3 };
+    saveNow();
+    sfx.adopt();
+  }
+
+  function sellBabyPrice() {
+    return 80;
+  }
+
+  function keepBaby() {
+    if (!profile || !breedingReady()) return;
+    syncActiveRoom();
+    var parents = breedingParents();
+    if (!parents) { profile.breeding = null; saveNow(); return; }
+    var from = Math.random() < 0.5 ? parents.a : parents.b;
+    var b = findBreed(from.species, from.breed);
+    var count = (profile.rooms.filter(function (r) { return r.origin === 'baby'; }).length) + 1;
+    var babyId = 'b' + Date.now() + Math.floor(Math.random() * 1000);
+    var gender = Math.random() < 0.5 ? 'male' : 'female';
+    var baby = normalizeRoom({
+      id: babyId,
+      origin: 'baby',
+      species: from.species,
+      breed: from.breed,
+      name: '宝宝' + count,
+      gender: gender,
+      room: from.room,
+      stats: { hunger: 80, thirst: 80, mood: 88, clean: 86, health: 92 },
+      furniture: {},
+      waste: [],
+      pet: { x: 180, y: defaultPetY(), facing: 'front' },
+      created: Date.now(),
+      petCreated: Date.now()
+    });
+    profile.rooms.push(baby);
+    profile.breeding = null;
+    roomMsg = { text: '宝宝出生了，住在 ' + baby.name + ' 的育婴房。', until: t + 4 };
+    roomPage = Math.floor((profile.rooms.length - 1) / 4);
+    saveNow();
+    showBubble('妈妈爸爸的新宝宝出生啦！', 4);
+    sfx.adopt();
+  }
+
+  function sellBaby() {
+    if (!profile || !breedingReady()) return;
+    syncActiveRoom();
+    var parents = breedingParents();
+    if (!parents) { profile.breeding = null; saveNow(); return; }
+    var price = sellBabyPrice();
+    profile.coins = clamp((profile.coins || 0) + price, 0, 99999);
+    [parents.a, parents.b].forEach(function (room) {
+      room.stats.mood = clamp(room.stats.mood - 15, 0, 100);
+    });
+    if (parents.a.id === profile.roomKey) profile.stats.mood = parents.a.stats.mood;
+    if (parents.b.id === profile.roomKey) profile.stats.mood = parents.b.stats.mood;
+    profile.breeding = null;
+    roomMsg = { text: '把宝宝送走了…获得 ' + price + ' 金币，父母心情各 -15。', until: t + 4.5 };
+    saveNow();
+    toast = { text: '出售宝宝获得 ' + price + ' 金币，父母心情 -15。', until: t + 4, kind: 'good' };
+    sfx.feed();
+  }
+
+  function buyRoomFromList() {
+    roomListOpen = false;
+    shopOpen = true;
+    shopTab = 'room';
+    shopPage = 0;
+    shopMsg = null;
+    sfx.tap();
   }
 
   function loadProfile() {
@@ -606,6 +959,7 @@
       y: Math.round(petState.y),
       facing: petState.facing
     };
+    syncActiveRoom();
     try {
       window.localStorage.setItem(SAVE_KEY, JSON.stringify(profile));
       storageOK = true;
@@ -685,7 +1039,7 @@
     return { minX: 72, maxX: 280, minY: fy + 54, maxY: VH - 158, floorY: fy };
   }
   function defaultPetY() { return VH - 200; }
-  function uiOpen() { return helpOpen || shopOpen || quizOpen || !!inventoryKind || decorateMode; }
+  function uiOpen() { return helpOpen || shopOpen || quizOpen || !!inventoryKind || decorateMode || roomListOpen; }
   function petGroundY() { return petState.y || defaultPetY(); }
   function petDisplaySize() {
     var b = petBounds();
@@ -1012,6 +1366,7 @@
       if (t > nextScratchAt) {
         nextScratchAt = t + rand(10, 18);
         var scChance = profile.stats.mood < 55 ? 0.32 : 0.14;
+        if (profile.species === 'dog' && profile.breed === 'husky') scChance = Math.min(0.72, scChance * 2);
         if (ownedFurnitureList().length && Math.random() < scChance) {
           if (startScratch()) {
             petState.x = clamp(petState.x, b.minX, b.maxX);
@@ -1045,13 +1400,19 @@
     hitAreas.push({ id: id, x: x, y: y, w: w, h: h, data: data });
   }
 
-  function clicked(p) {
+  function hitAt(p) {
     for (var i = hitAreas.length - 1; i >= 0; i--) {
       var a = hitAreas[i];
-      if (p.x >= a.x && p.x <= a.x + a.w && p.y >= a.y && p.y <= a.y + a.h) {
-        handleHit(a, p);
-        return true;
-      }
+      if (p.x >= a.x && p.x <= a.x + a.w && p.y >= a.y && p.y <= a.y + a.h) return a;
+    }
+    return null;
+  }
+
+  function clicked(p) {
+    var h = hitAt(p);
+    if (h) {
+      handleHit(h, p);
+      return true;
     }
     return false;
   }
@@ -1062,12 +1423,55 @@
     if (id === 'mute') { toggleMute(); return; }
     if (id === 'help') { openHelp(); return; }
     if (id === 'shop') { openShop(); return; }
+    if (id === 'homeDecorate') { openDecorate(null); return; }
+    if (id === 'homeRooms') { openRoomList(); return; }
+    if (roomListOpen) {
+      if (id === 'roomClose') { roomListOpen = false; roomBreedMode = false; breedSel = []; sfx.tap(); return; }
+      if (id === 'roomPage') { roomPage = Math.max(0, roomPage + a.data); sfx.tap(); return; }
+      if (id === 'roomSwitch') {
+        if (!roomBreedMode && a.data != null) { switchRoom(Number(a.data)); roomListOpen = false; sfx.tap(); }
+        return;
+      }
+      if (id === 'roomBreedToggle') {
+        if (profile.breeding) { roomMsg = { text: '已经有一对在繁殖中，先接生或出售。', until: t + 2.5 }; sfx.nope(); return; }
+        roomBreedMode = !roomBreedMode;
+        breedSel = [];
+        roomMsg = roomBreedMode ? { text: '选择一公一母两只宠物。', until: t + 3 } : null;
+        sfx.tap();
+        return;
+      }
+      if (id === 'breedPick') {
+        var rid = String(a.data || '');
+        var room = getRoomById(rid);
+        if (!room) return;
+        var at = breedSel.indexOf(rid);
+        if (at >= 0) { breedSel.splice(at, 1); sfx.tap(); return; }
+        if (breedSel.length >= 2) breedSel = [];
+        if (breedSel.length === 1) {
+          var otherRoom = getRoomById(breedSel[0]);
+          if (otherRoom && otherRoom.gender === room.gender) {
+            roomMsg = { text: '两只宠物需要一公一母。', until: t + 2.4 };
+            sfx.nope();
+            return;
+          }
+        }
+        breedSel.push(rid);
+        sfx.tap();
+        return;
+      }
+      if (id === 'breedStart') { startBreeding(); return; }
+      if (id === 'birthKeep') { keepBaby(); return; }
+      if (id === 'birthSell') { sellBaby(); return; }
+      if (id === 'roomBuy') { buyRoomFromList(); return; }
+      return;
+    }
     if (shopOpen) {
       if (id === 'closeShop') { shopOpen = false; sfx.tap(); return; }
       if (id === 'shopTab') { shopTab = a.data; shopPage = 0; shopMsg = null; sfx.tap(); return; }
       if (id === 'shopPage') { shopPage += a.data; shopMsg = null; sfx.tap(); return; }
       if (id === 'buy') { buyItem(a.data); return; }
       if (id === 'buyFurniture') { buyFurniture(a.data); return; }
+      if (id === 'buyRoom') { openNewRoomAdoption(); return; }
       if (id === 'decorateItem') { openDecorate(a.data); return; }
       if (id === 'shopDecorate') { openDecorate(null); return; }
       if (id === 'shopQuiz') { openQuizSetup(); return; }
@@ -1099,7 +1503,6 @@
       if (id === 'decoFurniture') { selectedFurniture = a.data; decoMsg = null; sfx.tap(); return; }
       if (id === 'decoColor') { if (selectedFurniture) setFurnitureColor(selectedFurniture, a.data); return; }
       if (id === 'decoRepair') { if (selectedFurniture) repairFurniture(selectedFurniture); return; }
-      if (id === 'decoFloor') { if (selectedFurniture && p) moveFurnitureTo(selectedFurniture, p.x, p.y); return; }
       return;
     }
     if (helpOpen) {
@@ -1115,13 +1518,21 @@
       return;
     }
     if (id === 'start') { startAdoption(); return; }
-    if (id === 'backSpecies') { phase = 'title'; sfx.tap(); return; }
-    if (id === 'backTitle') { phase = 'title'; sfx.tap(); return; }
+    if (id === 'backSpecies') {
+      if (sel.newRoom) { cancelNewRoomAdoption(); return; }
+      phase = 'title'; sfx.tap(); return;
+    }
+    if (id === 'backTitle') {
+      if (sel.newRoom) { cancelNewRoomAdoption(); return; }
+      phase = 'title'; sfx.tap(); return;
+    }
     if (id === 'species') { chooseSpecies(a.data); return; }
     if (id === 'randomPet') { randomPet(); return; }
     if (id === 'breed') { chooseBreed(a.data); return; }
+    if (id === 'breedPage') { breedPage = Math.max(0, breedPage + a.data); sfx.tap(); return; }
     if (id === 'randomBreed') { chooseBreed(pick(BREEDS[sel.species]).id); return; }
     if (id === 'room') { sel.room = a.data; sfx.tap(); return; }
+    if (id === 'gender') { chooseGender(a.data); return; }
     if (id === 'backBreed') { hideNameInput(); phase = 'breed'; sel.breed = null; sfx.tap(); return; }
     if (id === 'confirm') { confirmAdoption(); return; }
     if (id === 'again') { phase = 'species'; sfx.tap(); return; }
@@ -1140,9 +1551,40 @@
     if (canvas.focus) canvas.focus();
     var p = screenToLogical(e.clientX, e.clientY);
     if (!p) return;
+    if (decorateMode) {
+      var dh = hitAt(p);
+      if (dh && dh.id === 'decoFurniture' && profile && profile.furniture[dh.data]) {
+        var df = profile.furniture[dh.data];
+        selectedFurniture = dh.data;
+        decoDrag = { id: dh.data, ox: p.x, oy: p.y, fx: df.x, fy: df.y, moved: false };
+        try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      }
+    }
     clicked(p);
     e.preventDefault();
   }, { passive: false });
+
+  canvas.addEventListener('pointermove', function (e) {
+    if (!decoDrag || !decorateMode || !profile) return;
+    var p = screenToLogical(e.clientX, e.clientY);
+    if (!p) return;
+    var f = profile.furniture[decoDrag.id];
+    if (!f) { decoDrag = null; return; }
+    var b = petBounds();
+    f.x = clamp(decoDrag.fx + (p.x - decoDrag.ox), 34, VW - 34);
+    f.y = clamp(decoDrag.fy + (p.y - decoDrag.oy), b.floorY + 38, VH - 162);
+    decoDrag.moved = decoDrag.moved || Math.abs(p.x - decoDrag.ox) > 2 || Math.abs(p.y - decoDrag.oy) > 2;
+    e.preventDefault();
+  }, { passive: false });
+
+  function endDecoDrag(e) {
+    if (!decoDrag) return;
+    if (decoDrag.moved) saveNow();
+    decoDrag = null;
+    try { if (e && canvas.hasPointerCapture) canvas.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  }
+  canvas.addEventListener('pointerup', endDecoDrag);
+  canvas.addEventListener('pointercancel', endDecoDrag);
 
   canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 
@@ -1156,7 +1598,10 @@
     if (k === 'm') { toggleMute(); e.preventDefault(); return; }
     if (k === 'escape') {
       if (uiOpen()) { closeOverlay(); }
-      else if (phase === 'species' || phase === 'breed' || phase === 'confirm') { phase = 'title'; }
+      else if (phase === 'species' || phase === 'breed' || phase === 'confirm') {
+        if (sel.newRoom && profile) cancelNewRoomAdoption();
+        else phase = 'title';
+      }
       e.preventDefault();
       return;
     }
@@ -1197,7 +1642,8 @@
       if (k === '1') doAction('feed');
       else if (k === '2') doAction('water');
       else if (k === '3') doAction('play');
-      else if (k === '4') doAction('bath');
+      else if (k === '4') doAction('medicine');
+      else if (k === '5') doAction('bath');
     }
   });
 
@@ -1249,6 +1695,11 @@
     decorateMode = false;
     selectedFurniture = null;
     decoMsg = null;
+    decoDrag = null;
+    roomListOpen = false;
+    roomBreedMode = false;
+    breedSel = [];
+    roomMsg = null;
     sfx.tap();
   }
 
@@ -1265,7 +1716,12 @@
     decorateMode = false;
     selectedFurniture = null;
     quiz = null;
+    roomListOpen = false;
+    roomBreedMode = false;
+    breedSel = [];
+    roomMsg = null;
     recentIntake = [];
+    recentMeds = [];
     nextPoopAt = 26;
     nextPeeAt = 30;
     wasteDecayTimer = 8;
@@ -1284,9 +1740,40 @@
   /* --------------------------------------------------------------- adoption */
   function startAdoption() {
     hideNameInput();
-    sel = { species: 'cat', breed: 'white', name: '小白', room: 'pink' };
+    sel = { species: 'cat', breed: 'white', name: '小白', room: 'pink', gender: 'random', newRoom: false, price: 0 };
+    breedPage = 0;
     phase = 'species';
     sfx.select();
+  }
+
+  function chooseGender(g) {
+    sel.gender = (g === 'male' || g === 'female' || g === 'random') ? g : 'random';
+    sfx.tap();
+  }
+
+  function openNewRoomAdoption() {
+    if (!profile) return;
+    var price = roomPrice();
+    if (profile.coins < price) {
+      shopMsg = { text: '金币不足，新房间需要 ' + price + ' 金币。', until: t + 2, good: false };
+      sfx.nope();
+      return;
+    }
+    hideNameInput();
+    sel = { species: 'cat', breed: 'white', name: '小白', room: 'pink', gender: 'random', newRoom: true, price: price };
+    breedPage = 0;
+    shopOpen = false;
+    roomListOpen = false;
+    phase = 'species';
+    sfx.select();
+  }
+
+  function cancelNewRoomAdoption() {
+    hideNameInput();
+    sel.newRoom = false;
+    sel.price = 0;
+    phase = 'home';
+    sfx.tap();
   }
 
   function chooseSpecies(sp) {
@@ -1294,6 +1781,7 @@
     sel.species = sp;
     sel.breed = null;
     sel.name = '';
+    breedPage = 0;
     phase = 'breed';
     sfx.select();
   }
@@ -1325,13 +1813,53 @@
     if (nameInput) chosenName = String(nameInput.value || '').trim().slice(0, 8);
     if (!chosenName) chosenName = String(sel.name || '').trim().slice(0, 8);
     if (!chosenName) chosenName = b.petName;
+    var resolvedGender = sel.gender === 'female' ? 'female' : (sel.gender === 'male' ? 'male' : (Math.random() < 0.5 ? 'male' : 'female'));
     hideNameInput();
-    profile = newProfile(sel.species, sel.breed, chosenName, sel.room);
-    resetPetState();
-    recentIntake = [];
-    nextPoopAt = t + 26;
-    nextPeeAt = t + 30;
-    wasteDecayTimer = 8;
+    var extraRoom = !!(sel.newRoom && profile);
+    if (extraRoom) {
+      if (profile.coins < sel.price) {
+        sel.newRoom = false;
+        phase = 'home';
+        toast = { text: '金币不够买新房间了。', until: t + 3, kind: 'bad' };
+        sfx.nope();
+        return;
+      }
+      syncActiveRoom();
+      var newRoom = normalizeRoom({
+        id: 'r' + Date.now() + Math.floor(Math.random() * 1000),
+        origin: 'adopt',
+        species: sel.species,
+        breed: sel.breed,
+        name: chosenName,
+        gender: resolvedGender,
+        room: sel.room,
+        stats: { hunger: R.startHunger, thirst: R.startThirst, mood: R.startMood, clean: R.startClean, health: 90 },
+        furniture: {},
+        waste: [],
+        pet: { x: 180, y: defaultPetY(), facing: 'front' },
+        created: Date.now(),
+        petCreated: Date.now()
+      });
+      profile.coins = clamp(profile.coins - sel.price, 0, 99999);
+      profile.rooms.push(newRoom);
+      profile.activeRoom = profile.rooms.length - 1;
+      profile.roomPurchases = Math.min(30, (profile.roomPurchases || 0) + 1);
+      loadRoomIntoActive(profile.activeRoom);
+      profile.roomKey = newRoom.id;
+      profile.roomOrigin = 'adopt';
+      profile.petCreated = newRoom.petCreated;
+    } else {
+      profile = newProfile(sel.species, sel.breed, chosenName, sel.room, resolvedGender);
+      ensureRoomModel(profile);
+      resetPetState();
+      recentIntake = [];
+      recentMeds = [];
+      nextPoopAt = t + 26;
+      nextPeeAt = t + 30;
+      wasteDecayTimer = 8;
+    }
+    sel.newRoom = false;
+    sel.price = 0;
     muted = profile.sound === false;
     shown = {
       hunger: profile.stats.hunger,
@@ -1342,15 +1870,17 @@
     };
     phase = 'home';
     helpOpen = false;
+    shopOpen = false;
+    roomListOpen = false;
     actionFx = null;
     particles.length = 0;
     floaters.length = 0;
     newAdoption = true;
     petHintUntil = t + 20;
-    showBubble('以后请多多关照呀！', 4.5);
+    showBubble(extraRoom ? '新房间，请多关照呀！' : '以后请多多关照呀！', 4.5);
     saveNow();
     toast = {
-      text: profile.name + '已经记住你啦 · ' + (storageOK ? '会自动存档' : '仅本次陪伴'),
+      text: extraRoom ? (profile.name + '住进了新房间 · 房间 ' + profile.rooms.length) : (profile.name + '已经记住你啦 · ' + (storageOK ? '会自动存档' : '仅本次陪伴')),
       until: t + 5.5,
       kind: 'good'
     };
@@ -1362,6 +1892,7 @@
     feed: { stat: 'hunger', label: '喂食', hint: '选择食物', color: '#f0a65c', dark: '#c77d38' },
     water: { stat: 'thirst', label: '喝水', hint: '选择饮品', color: '#7fc1e8', dark: '#4a95c2' },
     play: { stat: 'mood', label: '陪玩', hint: '选择玩具', color: '#ef8fa6', dark: '#c96880' },
+    medicine: { stat: 'health', label: '喂药', hint: '选择药品', color: '#e58b8b', dark: '#b35a5a' },
     bath: { stat: 'clean', label: '洗澡', hint: '清洁', color: '#7fcbb0', dark: '#4c9f84' }
   };
 
@@ -1375,6 +1906,9 @@
     { id: 'dogfood', cat: 'food', name: '狗粮', icon: 'dogfood', price: 5, hunger: 21, mood: 2, pref: ['dog'], blurb: '脆脆的骨头形狗粮。' },
     { id: 'rabbitfood', cat: 'food', name: '兔粮', icon: 'rabbitfood', price: 4, hunger: 18, mood: 2, pref: ['rabbit'], blurb: '混了胡萝卜粒的兔粮。' },
     { id: 'hamsterfood', cat: 'food', name: '鼠粮', icon: 'hamsterfood', price: 4, hunger: 16, mood: 2, pref: ['hamster'], blurb: '一小碗谷物和种子。' },
+    { id: 'probiotic', cat: 'medicine', name: '益生菌', icon: 'probiotic', price: 7, health: 12, pref: [], blurb: '温和调理，恢复 12 点健康。' },
+    { id: 'vitamin', cat: 'medicine', name: '营养片', icon: 'vitamin', price: 10, health: 18, pref: [], blurb: '补充营养，恢复 18 点健康。' },
+    { id: 'remedy', cat: 'medicine', name: '宠物药', icon: 'remedy', price: 16, health: 30, pref: [], blurb: '强效恢复 30 点健康，别吃过量。' },
     { id: 'water', cat: 'drink', name: '清水', icon: 'water', price: 1, thirst: 14, pref: [], blurb: '干净清凉的饮用水。' },
     { id: 'milk', cat: 'drink', name: '羊奶', icon: 'milk', price: 4, thirst: 22, mood: 2, pref: ['cat', 'hamster'], blurb: '温热的小瓶羊奶。' },
     { id: 'juice', cat: 'drink', name: '胡萝卜汁', icon: 'juice', price: 4, thirst: 22, mood: 2, pref: ['rabbit', 'hamster'], blurb: '甜甜的胡萝卜汁。' },
@@ -1397,6 +1931,9 @@
     dogfood: '狗粮脆脆的，嚼起来好香！',
     rabbitfood: '兔粮里有胡萝卜粒～',
     hamsterfood: '鼠粮里好多小种子！',
+    probiotic: '益生菌，味道怪怪的…',
+    vitamin: '营养片，苦苦的…',
+    remedy: '吃完药会好起来的…',
     water: '咕嘟咕嘟，好清凉～',
     milk: '羊奶暖暖的。',
     juice: '甜甜的胡萝卜汁！',
@@ -1479,7 +2016,7 @@
   ];
   var FURNITURE_BY_ID = {};
   FURNITURE.forEach(function (f) { FURNITURE_BY_ID[f.id] = f; });
-  var CAT_LABEL = { food: '食物', drink: '饮水', toy: '玩具', furniture: '家具' };
+  var CAT_LABEL = { food: '食物', drink: '饮水', toy: '玩具', furniture: '家具', medicine: '药品' };
   var PREF_LABEL = { cat: '猫咪', dog: '狗狗', rabbit: '兔子', hamster: '仓鼠' };
 
   function itemsOf(cat) { return ITEMS.filter(function (it) { return it.cat === cat; }); }
@@ -1500,6 +2037,7 @@
   function itemPrimary(it) {
     if (it.cat === 'food') return { key: 'hunger', label: '饱腹', color: '#b96f30' };
     if (it.cat === 'drink') return { key: 'thirst', label: '水分', color: '#4688b0' };
+    if (it.cat === 'medicine') return { key: 'health', label: '健康', color: '#b35a5a' };
     return { key: 'mood', label: '心情', color: '#b85a72' };
   }
   function bestOwnedItem(cat) {
@@ -1534,7 +2072,7 @@
     var it = ITEM_BY_ID[id];
     if (!it || itemCount(id) <= 0) return;
     var prim = itemPrimary(it);
-    if (profile.stats[prim.key] >= 99.5) {
+    if (profile.stats[prim.key] >= 99.5 && it.cat !== 'medicine') {
       showBubble('已经满满的了～', 2.2);
       sfx.nope();
       return;
@@ -1559,6 +2097,15 @@
         profile.stats.health = clamp((profile.stats.health || 90) - overfeedLoss, 0, 100);
       }
     }
+    var medOverdose = 0;
+    if (it.cat === 'medicine') {
+      recentMeds.push(t);
+      recentMeds = recentMeds.filter(function (v) { return t - v < 60; });
+      if (recentMeds.length >= 3) {
+        medOverdose = Math.min(40, 15 + (recentMeds.length - 3) * 10);
+        profile.stats.health = clamp((profile.stats.health || 90) - medOverdose, 0, 100);
+      }
+    }
     profile.totalCare++;
     petState.mode = 'idle';
     petState.pose = 'stand';
@@ -1570,7 +2117,7 @@
     petState.pottyBox = null;
     petState.pottyT = 0;
     actionFx = {
-      type: it.cat === 'food' ? 'feed' : (it.cat === 'drink' ? 'water' : 'play'),
+      type: it.cat === 'food' ? 'feed' : (it.cat === 'drink' ? 'water' : (it.cat === 'medicine' ? 'feed' : 'play')),
       itemId: id,
       age: 0,
       dur: ITEM_DUR[id] || (it.cat === 'toy' ? 2.5 : 2.3)
@@ -1578,6 +2125,7 @@
     var line = ITEM_LINES[id] || (it.cat === 'toy' ? '再玩一会儿嘛！' : (it.cat === 'food' ? '好吃，谢谢～' : '咕嘟咕嘟，好喝～'));
     if (preferred) line = '最喜欢！' + line;
     if (overfeedLoss > 0) line = '吃得太急了…肚子有点不舒服…';
+    if (medOverdose > 0) line = '吃药过量了…身体好难受…';
     showBubble(line, 3.1);
     floaters.length = 0;
     var psize = petDisplaySize();
@@ -1585,6 +2133,7 @@
     addFloater(prim.label + ' +' + Math.round(gain), prim.color, clamp(petState.x + psize * 0.5, 52, 308), fy);
     if (preferred) addFloater('超级喜欢 +4 心情', '#c96880', clamp(petState.x - psize * 0.5, 52, 308), fy + 14);
     if (overfeedLoss > 0) addFloater('健康 -' + overfeedLoss, '#b35a5a', clamp(petState.x - psize * 0.5, 52, 308), fy + 28);
+    if (medOverdose > 0) addFloater('过量 健康 -' + medOverdose, '#b35a5a', clamp(petState.x - psize * 0.5, 52, 308), fy + 42);
     spawnItemParticles(it, psize, preferred);
     if (it.cat === 'food') sfx.feed();
     else if (it.cat === 'drink') sfx.water();
@@ -1638,6 +2187,7 @@
     else if (it.id === 'dogfood') crumb('#9c623e', 6);
     else if (it.id === 'rabbitfood') { crumb('#e59a4f', 4); crumb('#8fbd6e', 2); }
     else if (it.id === 'hamsterfood') crumb('#d8c08a', 7);
+    else if (it.cat === 'medicine') { sparkle(5, '#f2a7b7'); addHearts(1); }
     else if (it.id === 'water') drop('#8ccbe9', 8);
     else if (it.id === 'milk') drop('#fff8e8', 8);
     else if (it.id === 'juice') drop('#ef9d4f', 8);
@@ -1713,6 +2263,7 @@
 
   function openDecorate(id) {
     if (!profile) return;
+    decoDrag = null;
     helpOpen = false;
     shopOpen = false;
     quizOpen = false;
@@ -1762,6 +2313,7 @@
     decorateMode = false;
     selectedFurniture = null;
     decoMsg = null;
+    decoDrag = null;
     saveNow();
     sfx.tap();
   }
@@ -1859,6 +2411,7 @@
     if (type === 'feed') { openInventory('food'); return; }
     if (type === 'water') { openInventory('drink'); return; }
     if (type === 'play') { openInventory('toy'); return; }
+    if (type === 'medicine') { openInventory('medicine'); return; }
     if (type === 'bath') doBath();
   }
 
@@ -1922,7 +2475,8 @@
     profile.stats.mood = clamp(profile.stats.mood + 2, 0, 100);
     profile.totalCare++;
     addHearts(4);
-    showBubble('嘿嘿，好舒服～', 2.2);
+    var isHusky = profile.species === 'dog' && profile.breed === 'husky';
+    showBubble(isHusky ? '欧呦？' : '嘿嘿，好舒服～', 2.2);
     var psize = petDisplaySize();
     addFloater('心情 +2', '#c96880', clamp(petState.x - psize * 0.52, 52, 308), petGroundY() - psize * 0.74);
     sfx.pet();
@@ -2164,6 +2718,17 @@
   function drawDogEars(g, hx, hy, p, sad, time, b, behind, side) {
     var bounce = (!sad && Math.sin(time * 2.4) > 0.65) ? 0.4 : 0;
     var droop = sad ? 0.24 : 0;
+    if (p.bigEars || p.mask) {
+      var earD = sad ? 2 : 0;
+      if (behind) {
+        poly(g, [[hx - 5.5, hy - 4], [hx - 6.5, hy - 13 - earD], [hx - 0.5, hy - 7.5]], p.shade, p.outline, 1.1);
+        poly(g, [[hx - 4.5, hy - 5.5], [hx - 5.5, hy - 10.5 - earD], [hx - 2, hy - 8]], p.inner, null, 0);
+      } else {
+        poly(g, [[hx + 1.5, hy - 4.5], [hx + 5 + (p.bigEars ? 1.5 : 0), hy - 14.5 - earD], [hx + 9.5, hy - 7]], p.body, p.outline, 1.2);
+        poly(g, [[hx + 3, hy - 6], [hx + 5, hy - 11.5 - earD], [hx + 8, hy - 7.8]], p.inner, null, 0);
+      }
+      return;
+    }
     if (behind) {
       g.save();
       g.translate(hx - (side ? 5.5 : 6.2), hy - 2);
@@ -2713,6 +3278,8 @@
       ctx.restore();
     } else if (it.id === 'catfood' || it.id === 'dogfood' || it.id === 'rabbitfood' || it.id === 'hamsterfood') {
       drawItemIcon(it.icon, x, y - 22 + bob, 37);
+    } else if (it.cat === 'medicine') {
+      drawItemIcon(it.icon, x, y - 22 + bob, 36);
     } else if (it.id === 'milk') {
       ell(ctx, x, y - 2, 15, 4.5, '#fff8e8', '#d9b79a', 1.1);
       drawItemIconRot('milk', x - 3, y - 25 + bob, 34, -0.12);
@@ -3986,6 +4553,20 @@
       ctx.arc(8, 6, 2.8, Math.PI, 0);
       ctx.stroke();
       heartOn(ctx, 8, 10, 1.4, '#e9899d');
+    } else if (kind === 'medicine') {
+      ctx.fillStyle = '#fff8ee';
+      ctx.strokeStyle = '#6d5142';
+      ctx.lineWidth = 1.2;
+      rr(ctx, 5, 4, 7, 10, 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#e58b8b';
+      rr(ctx, 6, 8, 5, 4, 1); ctx.fill();
+      ctx.fillStyle = '#fff7ef';
+      ctx.fillRect(7.4, 8.6, 2.2, 2.2);
+      ctx.fillRect(6.6, 9.5, 3.8, 1);
+      ctx.fillRect(7.5, 8, 1, 3.8);
+      ctx.fillStyle = '#e9dfd0';
+      ctx.fillRect(6, 2, 5, 2.2);
+      ctx.strokeRect(6, 2, 5, 2.2);
     } else if (kind === 'health') {
       heartOn(ctx, 8, 8.5, 5.4, '#e58b8b');
       ctx.strokeStyle = '#fff8f5';
@@ -4042,8 +4623,11 @@
     }
     text(profile.name, 16, 18, nameSize, '#5b4a42', 'left', 'bold');
     var nx = 16 + ctx.measureText(profile.name).width + 5;
+    var gsym = profile.gender === 'female' ? '♀' : '♂';
+    text(gsym, nx, 18, 10, profile.gender === 'female' ? '#d97a95' : '#5f8fb8', 'left', 'bold');
+    nx += 12;
     var b = findBreed(profile.species, profile.breed);
-    textFit(b.name, nx, 19, Math.max(50, 184 - nx), 9, 7, '#a77968', 'left', 'bold');
+    textFit(b.name, nx, 19, Math.max(40, 184 - nx), 9, 7, '#a77968', 'left', 'bold');
     var moodCol = s.mood >= 70 ? '#6b9c7d' : s.mood >= 40 ? '#b5865f' : '#c4626c';
     text('第' + dayNumber() + '天 · ' + moodLabel(), 16, 34, 8.5, moodCol, 'left', 'bold');
     // coins
@@ -4141,11 +4725,11 @@
     ctx.fillStyle = '#d9b59b';
     rr(ctx, VW / 2 - 18, top + 7, 36, 2.5, 2);
     ctx.fill();
-    var keys = ['feed', 'water', 'play', 'bath'];
-    var bw = 81;
-    var gap = 6;
-    var sx = (VW - (bw * 4 + gap * 3)) / 2;
-    for (var i = 0; i < 4; i++) {
+    var keys = ['feed', 'water', 'play', 'medicine', 'bath'];
+    var bw = 64;
+    var gap = 5;
+    var sx = (VW - (bw * keys.length + gap * (keys.length - 1))) / 2;
+    for (var i = 0; i < keys.length; i++) {
       var k = keys[i];
       var x = sx + i * (bw + gap);
       var y = top + 14;
@@ -4177,7 +4761,7 @@
     // key hint
     ctx.fillStyle = 'rgba(120,90,70,0.12)';
     ctx.fillRect(x + w - 18, y + 7, 12, 12);
-    text(String(k === 'feed' ? 1 : k === 'water' ? 2 : k === 'play' ? 3 : 4), x + w - 12, y + 13, 7, '#9b7e6c', 'center', 'bold');
+    text(String(k === 'feed' ? 1 : k === 'water' ? 2 : k === 'play' ? 3 : k === 'medicine' ? 4 : 5), x + w - 12, y + 13, 7, '#9b7e6c', 'center', 'bold');
     ctx.restore();
     if (!off) registerHit('action', x, y, w, h, k);
   }
@@ -4283,6 +4867,14 @@
     drawScratchPrompt();
     drawHeader();
     drawStats();
+    if (!decorateMode) {
+      panel(12, VH - 180, 68, 24, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.12)');
+      text('布置', 46, VH - 168, 8.8, '#7a5a48', 'center', 'bold');
+      registerHit('homeDecorate', 12, VH - 180, 68, 24);
+      panel(86, VH - 180, 68, 24, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.12)');
+      text('房间', 120, VH - 168, 8.8, '#7a5a48', 'center', 'bold');
+      registerHit('homeRooms', 86, VH - 180, 68, 24);
+    }
     var hasWaste = (profile.waste && profile.waste.length > 0) || (lb && (lb.litter || 0) > 0);
     if (hasWaste && !decorateMode) {
       text('点排泄物清理 · 点猫砂盆铲屎', VW / 2, VH - 149, 8.2, 'rgba(160,80,80,0.72)', 'center', 'bold');
@@ -4387,7 +4979,7 @@
     ell(ctx, 292, 64, 2, 2, '#b98e72', null, 0);
     text('像素宠物屋', 180, 84, 27, '#5b4a42', 'center', 'bold');
     text('和小小的它，慢慢生活', 180, 116, 10.5, '#a67c68', 'center', 'bold');
-    text('PIXEL PET HOME · v1.3', 180, 134, 7, '#c3a08b', 'center', 'bold');
+    text('PIXEL PET HOME · v1.5', 180, 134, 7, '#c3a08b', 'center', 'bold');
     // pet center
     var ground = VH - 245;
     ctx.globalAlpha = 0.18;
@@ -4411,7 +5003,7 @@
     rr(ctx, (VW - bw) / 2 + 4, by + 4, bw - 8, 17, 8); ctx.fill();
     text('开 始 领 养', VW / 2, by + 26, 16, '#fffaf2', 'center', 'bold');
     registerHit('start', (VW - bw) / 2, by, bw, 50);
-    text('四种小动物 · 十二个品种 · 自动存档', VW / 2, VH - 116, 8.5, '#a47a64', 'center', 'normal');
+    text('四种小动物 · 十四个品种 · 自动存档', VW / 2, VH - 116, 8.5, '#a47a64', 'center', 'normal');
     text('无论状态多差，它都不会离开你', VW / 2, VH - 98, 8.5, '#a47a64', 'center', 'normal');
     // footer paw
     drawPaw(VW / 2, VH - 66, 4, 'rgba(150,110,90,0.35)');
@@ -4467,7 +5059,7 @@
     drawIcon('play', VW / 2 - 76, by + 24, 19, '#b88d4e');
     text('交给缘分 · 随机领养', VW / 2 + 10, by + 24, 12.5, '#6d4f34', 'center', 'bold');
     registerHit('randomPet', (VW - bw) / 2, by, bw, 48);
-    text('每一种都有 3 个品种', VW / 2, by + 69, 8.2, '#b08a75', 'center', 'normal');
+    text('不同动物有不同品种，点卡片直接选', VW / 2, by + 69, 8.2, '#b08a75', 'center', 'normal');
     text('每一只小动物，都会一直陪着你。', VW / 2, VH - 58, 8.5, '#a47a64', 'center', 'normal');
   }
 
@@ -4480,8 +5072,15 @@
     var cw = 104;
     var gap = 10;
     var sx = (VW - (cw * 3 + gap * 2)) / 2;
-    for (var i = 0; i < 3; i++) {
-      var b = BREEDS[sp][i];
+    var allBreeds = BREEDS[sp];
+    var breedPages = Math.max(1, Math.ceil(allBreeds.length / 3));
+    if (breedPage >= breedPages) breedPage = breedPages - 1;
+    if (breedPage < 0) breedPage = 0;
+    var breedStart = breedPage * 3;
+    for (var bi = 0; bi < 3; bi++) {
+      var b = allBreeds[breedStart + bi];
+      if (!b) break;
+      var i = bi;
       var x = sx + i * (cw + gap);
       var y = top;
       panel(x, y, cw, ch, 14, '#fff9ef', '#c9a189', 'rgba(90,60,45,0.14)');
@@ -4501,7 +5100,17 @@
       text('选它', x + cw / 2, y + ch - 10, 9, '#c27788', 'center', 'bold');
       registerHit('breed', x, y, cw, ch, b.id);
     }
-    var by = top + ch + 16;
+    if (breedPages > 1) {
+      var py = top + ch + 4;
+      panel(VW / 2 - 64, py, 30, 24, 7, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+      text('‹', VW / 2 - 49, py + 12, 14, '#8c6b5a', 'center', 'bold');
+      registerHit('breedPage', VW / 2 - 64, py, 30, 24, -1);
+      text((breedPage + 1) + ' / ' + breedPages, VW / 2, py + 12, 9, '#8c6b5a', 'center', 'bold');
+      panel(VW / 2 + 34, py, 30, 24, 7, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+      text('›', VW / 2 + 49, py + 12, 14, '#8c6b5a', 'center', 'bold');
+      registerHit('breedPage', VW / 2 + 34, py, 30, 24, 1);
+    }
+    var by = top + ch + (breedPages > 1 ? 40 : 16);
     var bw = 210;
     panel((VW - bw) / 2, by, bw, 42, 12, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.14)');
     text('随机一个品种', VW / 2, by + 21, 11.5, '#6d4f34', 'center', 'bold');
@@ -4560,7 +5169,7 @@
   function drawConfirm() {
     var sp = sel.species;
     var b = findBreed(sp, sel.breed);
-    drawSelectHeader('遇见你的新伙伴', '取个名字，再选一间小屋', 'backBreed');
+    drawSelectHeader(sel.newRoom ? '新房间的新伙伴' : '遇见你的新伙伴', sel.newRoom ? ('新房间 ' + sel.price + ' 金币 · 取个名字再入住') : '取个名字，再选一间小屋', 'backBreed');
     var ground = clamp(VH * 0.40, 235, 330);
     var petSize = 150;
     // soft spotlight
@@ -4594,8 +5203,20 @@
     ctx.stroke();
     showNameInput({ x: 93, y: nameY + 14, w: 212, h: 26, font: 16 });
 
+    // gender choice
+    var genderY = nameY + 66;
+    text('性别', 32, genderY + 12, 9.5, '#7d6254', 'left', 'bold');
+    var gopts = [['male', '公', '#8fbfe8', '#4f86ae'], ['female', '母', '#f2a6b6', '#b06073'], ['random', '随机', '#f6d58d', '#a97832']];
+    for (var gi = 0; gi < gopts.length; gi++) {
+      var gx = 78 + gi * 78;
+      var gsel = sel.gender === gopts[gi][0];
+      panel(gx, genderY - 2, 70, 30, 9, gsel ? gopts[gi][2] : '#fff7e9', gsel ? gopts[gi][3] : '#c9a189', 'rgba(90,60,45,0.08)');
+      text(gopts[gi][1], gx + 35, genderY + 13, 9.2, gsel ? '#5b4a42' : '#9a7863', 'center', 'bold');
+      registerHit('gender', gx, genderY - 2, 70, 30, gopts[gi][0]);
+    }
+
     // room choice
-    var roomY = nameY + 68;
+    var roomY = genderY + 48;
     text('小屋颜色', 32, roomY + 8, 9.5, '#7d6254', 'left', 'bold');
     text('选一个你喜欢的', 328, roomY + 8, 7.8, '#b08a75', 'right', 'normal');
     var cardW = 96;
@@ -4620,6 +5241,134 @@
   }
 
   /* --------------------------------------------------------------- help UI */
+  function drawRoomList() {
+    if (!profile) return;
+    syncActiveRoom();
+    overlayBackdrop();
+    var x = 12, y = 18, w = 336, h = VH - 36;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    text('我的房间', x + 20, y + 31, 18, '#5b4a42', 'left', 'bold');
+    drawCoinBadge(x + w - 158, y + 14, 86, 24);
+    panel(x + w - 46, y + 12, 28, 28, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('×', x + w - 32, y + 26, 14, '#8c6b5a', 'center', 'bold');
+    registerHit('roomClose', x + w - 46, y + 12, 28, 28);
+
+    var br = profile.breeding;
+    var parents = breedingParents();
+    var cardsTop = y + 70;
+    if (br && parents) {
+      var bx = x + 14, byy = y + 52, bw = w - 28, bh = 128;
+      panel(bx, byy, bw, bh, 14, '#fff4e6', '#d0a782', 'rgba(90,60,45,0.10)');
+      text(parents.a.name + (parents.a.gender === 'female' ? ' ♀' : ' ♂') + ' × ' + parents.b.name + (parents.b.gender === 'female' ? ' ♀' : ' ♂'), x + w / 2, byy + 22, 10, '#6d5142', 'center', 'bold');
+      var ready = breedingReady();
+      if (ready) {
+        text('宝宝要出生了！', x + w / 2, byy + 45, 12, '#b06068', 'center', 'bold');
+        text('自己养会占用一个新育婴房；出售得 80 金币，父母心情各 -15。', x + w / 2, byy + 62, 7.6, '#a37b67', 'center', 'normal');
+        panel(x + 20, byy + 78, 140, 36, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+        text('自己养', x + 90, byy + 96, 11, '#6d4f34', 'center', 'bold');
+        registerHit('birthKeep', x + 20, byy + 78, 140, 36);
+        panel(x + w - 160, byy + 78, 140, 36, 10, '#f7d6dd', '#b87c88', 'rgba(90,60,45,0.10)');
+        text('出售 +80', x + w - 90, byy + 96, 11, '#8c4f5e', 'center', 'bold');
+        registerHit('birthSell', x + w - 160, byy + 78, 140, 36);
+      } else {
+        var total = Math.max(1, br.dueAt - br.startedAt);
+        var left = Math.max(0, br.dueAt - Date.now());
+        var pct = clamp(1 - left / total, 0, 1);
+        var hrs = Math.ceil(left / 3600000);
+        var dd = Math.floor(hrs / 24);
+        var hh = hrs % 24;
+        text('繁殖中… 还剩 ' + (dd > 0 ? dd + ' 天 ' : '') + hh + ' 小时', x + w / 2, byy + 48, 9.4, '#8c6b5a', 'center', 'bold');
+        rr(ctx, bx + 24, byy + 64, bw - 48, 12, 6);
+        ctx.fillStyle = '#eadccd'; ctx.fill();
+        rr(ctx, bx + 24, byy + 64, Math.max(6, (bw - 48) * pct), 12, 6);
+        ctx.fillStyle = '#e9a7b5'; ctx.fill();
+        text('现实时间 2 天 · 到期后可以自己养或出售', x + w / 2, byy + 96, 7.8, '#a37b67', 'center', 'normal');
+      }
+      cardsTop = byy + bh + 14;
+    } else {
+      text(roomBreedMode ? '选择一公一母两只宠物开始繁殖' : '选择房间，查看每只宠物独立的状态', x + 20, y + 58, 8.2, roomBreedMode ? '#b06068' : '#a37b67', 'left', 'normal');
+      cardsTop = y + 72;
+    }
+
+    var totalPages = Math.max(1, Math.ceil(profile.rooms.length / 4));
+    if (roomPage >= totalPages) roomPage = totalPages - 1;
+    if (roomPage < 0) roomPage = 0;
+    var pageStart = roomPage * 4;
+    var cardW = 154, cardH = 100, gap = 8;
+    var gridLeft = x + 12;
+    for (var i = 0; i < 4; i++) {
+      var idx = pageStart + i;
+      var room = profile.rooms[idx];
+      if (!room) break;
+      var col = i % 2, row = Math.floor(i / 2);
+      var cx = gridLeft + col * (cardW + gap);
+      var cy = cardsTop + row * (cardH + gap);
+      var active = idx === profile.activeRoom;
+      var picked = breedSel.indexOf(room.id) >= 0;
+      var isBaby = room.origin === 'baby';
+      panel(cx, cy, cardW, cardH, 12, active ? '#fff1d2' : (picked ? '#fff0f4' : (isBaby ? '#f4f8ff' : '#fffaf0')), active ? '#d6a14f' : (picked ? '#d993a7' : '#c9a189'), 'rgba(90,60,45,0.10)');
+      // room swatch
+      ell(ctx, cx + 20, cy + 23, 10, 10, cfff(room.room), '#c9a189', 1.2);
+      text(isBaby ? '育婴房' : ('房间 ' + (idx + 1)), cx + 36, cy + 17, 7.4, '#b08a75', 'left', 'bold');
+      text(room.name, cx + 36, cy + 35, 13, '#5b4a42', 'left', 'bold');
+      var gl = room.gender === 'female' ? '♀' : '♂';
+      text(gl, cx + cardW - 16, cy + 35, 12, room.gender === 'female' ? '#d97a95' : '#5f8fb8', 'center', 'bold');
+      var rb = findBreed(room.species, room.breed);
+      text(rb.name, cx + 12, cy + 55, 8.2, '#a77968', 'left', 'bold');
+      text('饱腹 ' + Math.round(room.stats.hunger) + ' · 心情 ' + Math.round(room.stats.mood) + ' · 健康 ' + Math.round(room.stats.health), cx + 12, cy + 74, 6.3, '#a37b67', 'left', 'normal');
+      if (active && !roomBreedMode) {
+        panel(cx + 12, cy + cardH - 22, 42, 16, 6, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.08)');
+        text('当前', cx + 33, cy + cardH - 14, 7.2, '#6d4f34', 'center', 'bold');
+      } else if (picked) {
+        text('已选', cx + 22, cy + cardH - 13, 7.4, '#b06068', 'left', 'bold');
+      }
+      if (roomBreedMode) registerHit('breedPick', cx, cy, cardW, cardH, room.id);
+      else registerHit('roomSwitch', cx, cy, cardW, cardH, idx);
+    }
+
+    if (totalPages > 1) {
+      text((roomPage + 1) + ' / ' + totalPages, x + w - 92, y + 63, 8.2, '#a37b67', 'center', 'bold');
+      panel(x + w - 70, y + 50, 24, 22, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+      text('‹', x + w - 58, y + 61, 13, '#8c6b5a', 'center', 'bold');
+      registerHit('roomPage', x + w - 70, y + 50, 24, 22, -1);
+      panel(x + w - 40, y + 50, 24, 22, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+      text('›', x + w - 28, y + 61, 13, '#8c6b5a', 'center', 'bold');
+      registerHit('roomPage', x + w - 40, y + 50, 24, 22, 1);
+    }
+
+    if (roomMsg && (!roomMsg.until || t < roomMsg.until)) {
+      panel(x + 20, y + h - 114, w - 40, 26, 8, '#fff6d9', '#d8b07a', 'rgba(90,60,45,0.08)');
+      textFit(roomMsg.text, x + w / 2, y + h - 101, w - 56, 8, 6.6, '#7a5a40', 'center', 'bold');
+    }
+
+    var by = y + h - 56;
+    if (br && parents) {
+      panel(x + w - 122, by, 106, 36, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+      text('回小屋', x + w - 69, by + 18, 10, '#8c6b5a', 'center', 'bold');
+      registerHit('roomClose', x + w - 122, by, 106, 36);
+      text('房间 ' + profile.rooms.length + ' 间 · 新房间 ' + roomPrice() + ' 金币', x + 20, by + 14, 8, '#a37b67', 'left', 'bold');
+    } else if (roomBreedMode) {
+      panel(x + 16, by, 106, 36, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+      text('取消', x + 69, by + 18, 10, '#8c6b5a', 'center', 'bold');
+      registerHit('roomBreedToggle', x + 16, by, 106, 36);
+      var canBreed = breedSel.length === 2;
+      panel(x + 134, by, 190, 36, 10, canBreed ? '#f6d58d' : '#eee5db', canBreed ? '#b88d4e' : '#c9b6a5', 'rgba(90,60,45,0.10)');
+      text('开始繁殖 · 2 天', x + 229, by + 18, 10, canBreed ? '#6d4f34' : '#a38d7c', 'center', 'bold');
+      registerHit('breedStart', x + 134, by, 190, 36);
+    } else {
+      panel(x + 16, by, 102, 36, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+      text('买新房间', x + 67, by + 18, 9, '#8c6b5a', 'center', 'bold');
+      registerHit('roomBuy', x + 16, by, 102, 36);
+      panel(x + 126, by, 90, 36, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+      text('繁育', x + 171, by + 18, 10, '#8c6b5a', 'center', 'bold');
+      registerHit('roomBreedToggle', x + 126, by, 90, 36);
+      panel(x + w - 116, by, 100, 36, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+      text('回小屋', x + w - 66, by + 18, 10, '#6d4f34', 'center', 'bold');
+      registerHit('roomClose', x + w - 116, by, 100, 36);
+    }
+  }
+
+
   function drawHelp() {
     ctx.fillStyle = 'rgba(54,38,34,0.58)';
     ctx.fillRect(0, 0, VW, VH);
@@ -4653,7 +5402,7 @@
     text('心情 ≥ 70 时，它会摇尾巴、眨眼、蹦蹦跳跳。', x + 18, ly + 66, 8.4, '#a37b67', 'left', 'normal');
     text('心情 < 70 时，耳朵会垂下来，还会偷偷掉眼泪。', x + 18, ly + 80, 8.4, '#a37b67', 'left', 'normal');
     text('点地板散步；拆家具时点它或「制止」，心情会下降。', x + 18, ly + 94, 7.8, '#a37b67', 'left', 'normal');
-    text('右上角商店：答题赚金币，买食物、饮水、玩具和家具。', x + 18, ly + 108, 7.8, '#7d6254', 'left', 'bold');
+    text('右上角商店：答题赚金币，买食物、饮水、玩具、药品和家具。', x + 18, ly + 108, 7.6, '#7d6254', 'left', 'bold');
     // close button
     var cby = y + h - 58;
     panel(x + 74, cby, w - 148, 40, 11, '#ef9fae', '#a85f70', 'rgba(80,50,45,0.12)');
@@ -4756,6 +5505,23 @@
         ell(ctx, 11, 8, 1.7, 1.2, '#f2df9f', '#8a6a3e', 0.8);
         ell(ctx, 16, 6, 1.7, 1.2, '#f2df9f', '#8a6a3e', 0.8);
         ell(ctx, 21, 8, 1.7, 1.2, '#f2df9f', '#8a6a3e', 0.8);
+      }
+    } else if (id === 'probiotic' || id === 'vitamin' || id === 'remedy') {
+      var mcol = id === 'probiotic' ? '#8fbf8a' : id === 'vitamin' ? '#f0b263' : '#e58b8b';
+      ctx.fillStyle = '#fff8ee'; ctx.strokeStyle = '#6d5142'; ctx.lineWidth = 1.3;
+      rr(ctx, 9, 8, 14, 20, 4); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = mcol;
+      rr(ctx, 10, 14, 12, 9, 2); ctx.fill();
+      ctx.fillStyle = '#e9dfd0'; ctx.fillRect(11, 4, 10, 5);
+      ctx.strokeRect(11, 4, 10, 5);
+      if (id === 'remedy') {
+        ctx.fillStyle = '#fff7ef';
+        ctx.fillRect(14.4, 17, 3.2, 3.2);
+        ctx.fillRect(13, 18.4, 6, 1.4);
+        ctx.fillRect(15, 15.4, 2, 7);
+      } else {
+        ctx.fillStyle = '#fff8ee';
+        ell(ctx, 16, 18.5, 2.6, 2.6, '#fff8ee', null, 0);
       }
     } else if (id === 'water') {
       ctx.beginPath();
@@ -4899,26 +5665,56 @@
     if (!locked) registerHit(owned ? 'decorateItem' : 'buyFurniture', x + w - bw - 9, y + h - 31, bw, 24, def.id);
   }
 
+  function drawRoomShopCard(x, y, w, h) {
+    var price = roomPrice();
+    var can = profile.coins >= price;
+    panel(x, y, w, h, 16, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+    // little house illustration
+    ctx.save();
+    ctx.translate(x + 58, y + 56);
+    for (var hrow = 2; hrow >= 0; hrow--) {
+      ctx.fillStyle = hrow === 0 ? '#f6d58d' : (hrow === 1 ? '#f2c5c9' : '#c8dcec');
+      rr(ctx, -22 + hrow * 4, -14 + hrow * 10, 44, 26, 7); ctx.fill();
+      ctx.strokeStyle = '#a97960'; ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.fillStyle = '#fff7e9'; rr(ctx, -6 + hrow * 4, -5 + hrow * 10, 12, 17, 3); ctx.fill();
+      ctx.fillStyle = '#e9a45a'; rr(ctx, 9 + hrow * 4, -8 + hrow * 10, 7, 8, 2); ctx.fill();
+    }
+    ctx.fillStyle = '#b97962'; poly(ctx, [[-30, -12], [0, -34], [30, -12]], '#b97962', '#7d5442', 1.5);
+    ctx.restore();
+    text('新房间', x + 112, y + 27, 17, '#5b4a42', 'left', 'bold');
+    text('已有 ' + profile.rooms.length + ' 个房间', x + 112, y + 45, 8.2, '#a77968', 'left', 'bold');
+    textFit('买下后可以再领养一只宠物，拥有独立状态和家具。', x + 112, y + 66, w - 128, 8.2, 7, '#a37b67', 'left', 'normal');
+    textFit('每次购买后价格翻倍（下一间 ' + Math.min(99999, price * 2) + ' 金币）', x + 112, y + 84, w - 128, 8.2, 6.6, '#b08a75', 'left', 'normal');
+    drawIcon('coin', x + 122, y + 116, 14, null);
+    text(String(price), x + 132, y + 116, 14, '#8a642f', 'left', 'bold');
+    var bw = 104;
+    panel(x + w - bw - 16, y + h - 46, bw, 34, 10, can ? '#f6d58d' : '#eee5db', can ? '#b88d4e' : '#c9b6a5', 'rgba(90,60,45,0.10)');
+    text(can ? '购买新房间' : '金币不足', x + w - 16 - bw / 2, y + h - 29, 9.5, can ? '#6d4f34' : '#a38d7c', 'center', 'bold');
+    registerHit('buyRoom', x + w - bw - 16, y + h - 46, bw, 34);
+
+  }
+
   function drawShop() {
     overlayBackdrop();
     var x = 8, y = 16, w = 344, h = VH - 32;
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
     text('宠物商店', x + 18, y + 25, 20, '#5b4a42', 'left', 'bold');
     drawCoinBadge(x + w - 108, y + 11, 98, 26);
-    var tabs = [['food', '食物'], ['drink', '饮水'], ['toy', '玩具'], ['furniture', '家具']];
+    var tabs = [['food', '食物'], ['drink', '饮水'], ['toy', '玩具'], ['furniture', '家具'], ['medicine', '药品'], ['room', '房间']];
     for (var i = 0; i < tabs.length; i++) {
-      var tx = x + 12 + i * 82;
+      var tx = x + 8 + i * 56;
       var sel = shopTab === tabs[i][0];
-      panel(tx, y + 47, 76, 30, 9, sel ? '#f6d58d' : '#fff7e9', sel ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
-      text(tabs[i][1], tx + 38, y + 62, 10.5, sel ? '#6d4f34' : '#9a7863', 'center', 'bold');
-      registerHit('shopTab', tx, y + 47, 76, 30, tabs[i][0]);
+      panel(tx, y + 47, 56, 30, 9, sel ? '#f6d58d' : '#fff7e9', sel ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
+      text(tabs[i][1], tx + 28, y + 62, 9.6, sel ? '#6d4f34' : '#9a7863', 'center', 'bold');
+      registerHit('shopTab', tx, y + 47, 56, 30, tabs[i][0]);
     }
     if (shopTab === 'furniture' && ownedFurnitureList().length) {
       panel(x + 132, y + 17, 100, 24, 7, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.08)');
       text('布置房间', x + 182, y + 29, 8.6, '#6d4f34', 'center', 'bold');
       registerHit('shopDecorate', x + 132, y + 17, 100, 24);
     }
-    var list = shopTab === 'furniture' ? FURNITURE : itemsOf(shopTab);
+    var isRoom = shopTab === 'room';
+    var list = isRoom ? [] : (shopTab === 'furniture' ? FURNITURE : itemsOf(shopTab));
     var perPage = 6;
     var pages = Math.max(1, Math.ceil(list.length / perPage));
     if (shopPage >= pages) shopPage = pages - 1;
@@ -4930,6 +5726,9 @@
     var cardH = clamp((VH - (hasPager ? 332 : 312)) / 3, 96, 132);
     var start = shopPage * perPage;
     var visible = list.slice(start, start + perPage);
+    if (isRoom) {
+      drawRoomShopCard(x + 12, gridTop, w - 24, 168);
+    }
     for (var j = 0; j < visible.length; j++) {
       var col = j % 2;
       var row = Math.floor(j / 2);
@@ -4948,9 +5747,11 @@
       registerHit('shopPage', x + w - 38, y + 79, 24, 22, 1);
     }
     if (!shopMsg) {
-      var tip = shopTab === 'furniture'
-        ? '家具只能买一件，购买后可换色、移动和修理。'
-        : (shopTab === 'food' ? '猫粮、狗粮、兔粮、鼠粮更适合对应的小动物。' : '不同宠物有不同偏好，喂它喜欢的会更开心。');
+      var tip = shopTab === 'room'
+        ? '新房间可以再领养一只宠物，每个房间有独立状态。'
+        : (shopTab === 'furniture'
+          ? '家具可在不同房间各买一件，同一房间不能重复。'
+          : (shopTab === 'medicine' ? '药品能恢复健康，短时间内吃太多会过量。' : (shopTab === 'food' ? '猫粮、狗粮、兔粮、鼠粮更适合对应的小动物。' : '不同宠物有不同偏好，喂它喜欢的会更开心。')));
       textFit(tip, x + w / 2, y + h - 104, w - 30, 8.2, 7, '#a37b67', 'center', 'normal');
     }
     if (shopMsg) {
@@ -5049,14 +5850,12 @@
     // top bar
     panel(8, 0, 344, 42, 12, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.22)');
     text('布置房间', 22, 18, 15, '#5b4a42', 'left', 'bold');
-    text('点家具选中，点地板移动', 22, 32, 7.2, '#a37b67', 'left', 'normal');
+    text('拖动家具移动，点色块换色', 22, 32, 7.2, '#a37b67', 'left', 'normal');
     panel(272, 6, 68, 30, 8, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
     text('完成', 306, 21, 9.5, '#6d4f34', 'center', 'bold');
     registerHit('decoDone', 272, 6, 68, 30);
 
-    // floor (before furniture so furniture wins)
-    var floorY = roomFloorY();
-    registerHit('decoFloor', 0, floorY + 8, VW, Math.max(20, VH - 126 - floorY));
+    // floor (furniture drag is handled by the canvas pointer events)
     list.forEach(function (entry) {
       var d = entry.def, f = entry.f;
       registerHit('decoFurniture', f.x - d.w / 2 - 4, f.y - d.h - 8, d.w + 8, d.h + 16, d.id);
@@ -5176,12 +5975,15 @@
   }
   function qChoice(subject, prompt, correct, wrongs) {
     var made = optionsFor(correct, wrongs);
-    return { subject: subject, prompt: prompt, options: made.options, answer: [made.answer], multi: false };
+    return { id: subject + '|' + prompt, subject: subject, prompt: prompt, options: made.options, answer: [made.answer], multi: false };
   }
   function qMulti(subject, prompt, corrects, wrongs) {
     var opts = shuffleArr(corrects.concat(wrongs));
     var ans = corrects.map(function (c) { return opts.indexOf(c); }).sort(function (a, b) { return a - b; });
-    return { subject: subject, prompt: prompt, options: opts, answer: ans, multi: true };
+    return { id: subject + '|' + prompt, subject: subject, prompt: prompt, options: opts, answer: ans, multi: true };
+  }
+  function isQuizSeen(id) {
+    return !!(profile && profile.quizSeen && profile.quizSeen[id]);
   }
   function subjectName(id) {
     var meta = SUBJECT_META.filter(function (s) { return s.id === id; })[0];
@@ -5230,13 +6032,28 @@
     return qChoice('语文', askNext ? '“' + pair[0] + '”的下一句是？' : '“' + pair[1] + '”的上一句是？', correct, pool);
   }
   function makeElementaryQuiz() {
-    var words = shuffleArr(WORDS.slice()).slice(0, 3);
-    var poems = shuffleArr(ELEM_POETRY.slice()).slice(0, 3);
     var qs = [];
-    for (var i = 0; i < 4; i++) qs.push(makeElementaryMath());
-    words.forEach(function (w) { qs.push(makeSimpleEnglish(w)); });
-    poems.forEach(function (p) { qs.push(makeSimplePoetry(p)); });
-    return shuffleArr(qs);
+    var used = {};
+    function take(gen, count) {
+      for (var n = 0; n < count; n++) {
+        var q = null;
+        for (var tryN = 0; tryN < 80; tryN++) {
+          var cand = gen();
+          if (!used[cand.id] && !isQuizSeen(cand.id)) { q = cand; break; }
+        }
+        if (!q) {
+          for (var fallbackN = 0; fallbackN < 80; fallbackN++) {
+            var fallback = gen();
+            if (!used[fallback.id]) { q = fallback; break; }
+          }
+        }
+        if (q) { used[q.id] = true; qs.push(q); }
+      }
+    }
+    take(function () { return makeElementaryMath(); }, 4);
+    take(function () { return makeSimpleEnglish(pick(WORDS)); }, 3);
+    take(function () { return makeSimplePoetry(pick(ELEM_POETRY)); }, 3);
+    return qs;
   }
 
   function mq(cat, subject, prompt, correct, wrongs) {
@@ -5280,17 +6097,13 @@
   ];
 
   function makeMiddleQuiz() {
-    var cats = ['geometry', 'equation', 'english', 'chinese', 'physics', 'chemistry', 'biology'];
-    var base = cats.map(function (cat) {
-      return pick(MIDDLE_BANK.filter(function (b) { return b.cat === cat; }));
-    });
-    var used = base.map(function (b) { return b.prompt; });
-    var rest = shuffleArr(MIDDLE_BANK.filter(function (b) { return used.indexOf(b.prompt) < 0; }));
-    var all = base.concat(rest.slice(0, 3));
-    shuffleArr(all);
-    return all.map(function (b) {
+    var all = MIDDLE_BANK.map(function (b) {
       return qChoice(b.subject, b.prompt, b.correct, b.wrongs);
     });
+    var fresh = all.filter(function (q) { return !isQuizSeen(q.id); });
+    var used = shuffleArr(all.filter(function (q) { return isQuizSeen(q.id); }));
+    var pool = fresh.length >= 10 ? shuffleArr(fresh) : shuffleArr(fresh).concat(used);
+    return pool.slice(0, 10);
   }
 
   function hq(subject, prompt, correct, wrongs) {
@@ -5374,28 +6187,176 @@
     ]
   };
 
+  WORDS.push(
+    ['school', '学校'], ['teacher', '老师'], ['student', '学生'], ['friend', '朋友'], ['family', '家庭'],
+    ['happy', '快乐的'], ['big', '大的'], ['small', '小的'], ['red', '红色'], ['blue', '蓝色'],
+    ['run', '跑'], ['jump', '跳'], ['sing', '唱歌'], ['dance', '跳舞'], ['clock', '时钟'],
+    ['door', '门'], ['window', '窗户'], ['hand', '手'], ['eye', '眼睛'], ['flower', '花']
+  );
+  ELEM_POETRY.push(
+    ['野火烧不尽', '春风吹又生'], ['不知细叶谁裁出', '二月春风似剪刀'], ['儿童散学归来早', '忙趁东风放纸鸢'],
+    ['小荷才露尖尖角', '早有蜻蜓立上头'], ['不识庐山真面目', '只缘身在此山中'], ['竹外桃花三两枝', '春江水暖鸭先知'],
+    ['桃花潭水深千尺', '不及汪伦送我情'], ['飞流直下三千尺', '疑是银河落九天'], ['采菊东篱下', '悠然见南山'],
+    ['白日放歌须纵酒', '青春作伴好还乡']
+  );
+
+  MIDDLE_BANK.push(
+    mq('geometry', '数学', '半径为 r 的圆的周长公式是？', '2πr', ['πr²', 'πr', '4πr']),
+    mq('geometry', '数学', '底为 b、高为 h 的三角形面积是？', '1/2bh', ['bh', '2bh', '1/2(b+h)']),
+    mq('geometry', '数学', '点 (0,0) 到点 (3,4) 的距离是？', '5', ['7', '4', '25']),
+    mq('geometry', '数学', '两条平行线被第三条直线所截，同位角？', '相等', ['互补', '互余', '无法确定']),
+    mq('equation', '数学', '不等式 2x > 6 的解集是？', 'x > 3', ['x < 3', 'x > 12', 'x < 12']),
+    mq('equation', '数学', '方程 x² = 9 的解是？', 'x = ±3', ['x = 3', 'x = −3', 'x = ±9']),
+    mq('equation', '数学', '方程 3x + 2 = 11 的解是？', 'x = 3', ['x = 2', 'x = 4', 'x = 9']),
+    mq('equation', '数学', '一次函数 y = 2x + 1 与 y 轴的交点是？', '(0, 1)', ['(1, 0)', '(0, 2)', '(−1, 0)']),
+    mq('english', '英语', '单词 achieve 的意思是？', '实现', ['避免', '接受', '改变']),
+    mq('english', '英语', '单词 necessary 的意思是？', '必要的', ['困难的', '危险的', '普通的']),
+    mq('english', '英语', '单词 influence 的意思是？', '影响', ['邀请', '介绍', '增加']),
+    mq('english', '英语', '单词 develop 的意思是？', '发展', ['依靠', '决定', '描述']),
+    mq('english', '英语', '“Practice makes perfect.” 的意思是？', '熟能生巧', ['实践出真知', '勤能补拙', '学无止境']),
+    mq('chinese', '语文', '“大漠孤烟直”的下一句是？', '长河落日圆', ['霜叶红于二月花', '柳暗花明又一村', '一览众山小']),
+    mq('chinese', '语文', '“晴川历历汉阳树”的下一句是？', '芳草萋萋鹦鹉洲', ['大漠孤烟直', '长河落日圆', '白云千载空悠悠']),
+    mq('chinese', '语文', '“乱花渐欲迷人眼”的下一句是？', '浅草才能没马蹄', ['千树万树梨花开', '霜叶红于二月花', '春风吹又生']),
+    mq('chinese', '语文', '“忽如一夜春风来”的下一句是？', '千树万树梨花开', ['浅草才能没马蹄', '长河落日圆', '春风又绿江南岸']),
+    mq('chinese', '语文', '“落红不是无情物”的下一句是？', '化作春泥更护花', ['柳暗花明又一村', '直挂云帆济沧海', '一览众山小']),
+    mq('chinese', '语文', '“采菊东篱下”的下一句是？', '悠然见南山', ['长河落日圆', '白云千载空悠悠', '柳暗花明又一村']),
+    mq('physics', '物理', '杠杆平衡的条件是？', 'F₁L₁ = F₂L₂', ['F₁L₂ = F₂L₁', 'F₁ = F₂', 'L₁ = L₂']),
+    mq('physics', '物理', '阿基米德原理中，浮力等于？', '排开液体所受的重力', ['物体自身的重力', '物体的质量', '液体的密度']),
+    mq('physics', '物理', '电功率的计算公式是？', 'P = UI', ['P = U/I', 'P = I/U', 'P = U²I']),
+    mq('physics', '物理', '焦耳定律的表达式是？', 'Q = I²Rt', ['Q = IRt', 'Q = I²R/t', 'Q = IR²t']),
+    mq('chemistry', '化学', '质量守恒定律是指？', '反应前后各物质质量总和相等', ['反应前后体积相等', '反应前后分子数相等', '反应前后元素种类改变']),
+    mq('chemistry', '化学', '氧元素在化合物中通常显什么化合价？', '−2', ['+2', '−1', '+1']),
+    mq('chemistry', '化学', '燃烧需要同时满足的条件不包括？', '催化剂', ['可燃物', '氧气', '达到着火点']),
+    mq('chemistry', '化学', '溶液的特征是？', '均一、稳定的混合物', ['均一、稳定的纯净物', '不均一的混合物', '透明的化合物']),
+    mq('biology', '生物', '呼吸作用的主要场所是？', '线粒体', ['叶绿体', '细胞核', '液泡']),
+    mq('biology', '生物', '生物的遗传物质主要是？', 'DNA', ['蛋白质', 'RNA', '糖类']),
+    mq('biology', '生物', '生态系统的组成成分通常包括？', '生产者、消费者、分解者', ['生产者、消费者', '消费者、分解者', '阳光、空气、水']),
+    mq('biology', '生物', '反射弧的传导方向是？', '感受器→传入神经→神经中枢→传出神经→效应器', ['效应器→传出神经→神经中枢→传入神经→感受器', '感受器→传出神经→神经中枢→传入神经→效应器', '神经中枢→感受器→传入神经→传出神经→效应器'])
+  );
+
+  HIGH_BANKS.chinese.push(
+    hq('chinese', '“惟江上之清风”的下一句是？', '与山间之明月', ['月出于东山之上', '徘徊于斗牛之间', '水光接天']),
+    hq('chinese', '“悟已往之不谏”的下一句是？', '知来者之可追', ['觉今是而昨非', '舟遥遥以轻飏', '风飘飘而吹衣']),
+    hq('chinese', '“木欣欣以向荣”的下一句是？', '泉涓涓而始流', ['善万物之得时', '感吾生之行休', '云无心以出岫']),
+    hq('chinese', '《陈情表》中“外无期功强近之亲”的下一句是？', '内无应门五尺之僮', ['茕茕孑立，形影相吊', '而刘夙婴疾病', '常在床蓐']),
+    hq('chinese', '《蜀道难》中形容蜀道难行的名句是？', '蜀道之难，难于上青天', ['一夫当关，万夫莫开', '天梯石栈相钩连', '猿猱欲度愁攀援']),
+    hq('chinese', '《春江花月夜》开篇写春江潮水的句子是？', '春江潮水连海平，海上明月共潮生', ['滟滟随波千万里，何处春江无月明', '江流宛转绕芳甸，月照花林皆似霰', '空里流霜不觉飞，汀上白沙看不见']),
+    hq('chinese', '《琵琶行》中表达同病相怜的句子是？', '同是天涯沦落人，相逢何必曾相识', ['别有幽愁暗恨生，此时无声胜有声', '东船西舫悄无言，唯见江心秋月白', '座中泣下谁最多，江州司马青衫湿']),
+    hq('chinese', '《登高》中写秋景的句子是？', '无边落木萧萧下，不尽长江滚滚来', ['万里悲秋常作客，百年多病独登台', '艰难苦恨繁霜鬓，潦倒新停浊酒杯', '风急天高猿啸哀，渚清沙白鸟飞回']),
+    hq('chinese', '《离骚》中表达忧国忧民的句子是？', '长太息以掩涕兮，哀民生之多艰', ['亦余心之所善兮，虽九死其犹未悔', '路漫漫其修远兮，吾将上下而求索', '制芰荷以为衣兮，集芙蓉以为裳']),
+    hq('chinese', '《兰亭集序》中写宇宙之大的句子是？', '仰观宇宙之大，俯察品类之盛', ['此地有崇山峻岭，茂林修竹', '清流激湍，映带左右', '天朗气清，惠风和畅']),
+    hq('chinese', '《归去来兮辞》中写云与鸟的句子是？', '云无心以出岫，鸟倦飞而知还', ['木欣欣以向荣，泉涓涓而始流', '悟已往之不谏，知来者之可追', '舟遥遥以轻飏，风飘飘而吹衣']),
+    hq('chinese', '《项脊轩志》结尾写枇杷树的句子是？', '庭有枇杷树，吾妻死之年所手植也', ['借书满架，偃仰啸歌', '冥然兀坐，万籁有声', '小鸟时来啄食，人至不去'])
+  );
+  HIGH_BANKS.math.push(
+    hq('math', '向量 a=(1,1,1)，b=(2,−1,0)，a·b 等于？', '1', ['2', '0', '3']),
+    hq('math', '点 (1,2,3) 到 x 轴的距离是？', '√13', ['√5', '√10', '3']),
+    hq('math', '椭圆 x²/25 + y²/16 = 1 的离心率是？', '3/5', ['4/5', '5/3', '4/3']),
+    hq('math', '双曲线 x²/9 − y²/16 = 1 的渐近线方程是？', 'y=±4/3x', ['y=±3/4x', 'y=±4x', 'y=±3x']),
+    hq('math', '抛物线 y² = 8x 的焦点坐标是？', '(2,0)', ['(0,2)', '(4,0)', '(0,4)']),
+    hq('math', '函数 f(x)=x³−3x 的极小值点是？', 'x=1', ['x=−1', 'x=0', 'x=3']),
+    hq('math', '等差数列首项为 1、公差为 2，第 5 项是？', '9', ['7', '11', '8']),
+    hq('math', '等比数列首项为 1、公比为 2，前 4 项和是？', '15', ['16', '8', '14']),
+    hq('math', '从 5 个数中任选 2 个，组合数是？', '10', ['20', '5', '25']),
+    hq('math', '直线 x + y − 1 = 0 的斜率是？', '−1', ['1', '0', '2']),
+    hq('math', '向量 a=(1,0,1)，b=(0,1,0)，夹角是？', '90°', ['60°', '45°', '30°']),
+    hq('math', '直线 l 的方向向量为 (1,2,2)，平面法向量为 (2,4,4)，则 l 与平面？', '垂直', ['平行', '相交但不垂直', '在平面内']),
+    hq('math', '函数 f(x)=eˣ 的导数是？', 'eˣ', ['xeˣ⁻¹', 'eˣ⁻¹', '1']),
+    hq('math', '定积分 ∫₀¹ 2x dx 等于？', '1', ['2', '0', '1/2'])
+  );
+  HIGH_BANKS.english.push(
+    hq('english', '单词 phenomenon 的意思是？', '现象', ['哲学', '幻觉', '阶段']),
+    hq('english', '单词 inevitable 的意思是？', '不可避免的', ['难以置信的', '无关紧要的', '不稳定的']),
+    hq('english', '单词 considerable 的意思是？', '相当大的', ['值得考虑的', '体贴的', '保守的']),
+    hq('english', '单词 acknowledge 的意思是？', '承认', ['知道', '忽略', '推荐']),
+    hq('english', '单词 consequence 的意思是？', '后果', ['顺序', '结论', '信心']),
+    hq('english', '单词 emphasize 的意思是？', '强调', ['同情', '减少', '估计']),
+    hq('english', '单词 perspective 的意思是？', '视角', ['坚持', '前景', '顺从']),
+    hq('english', '“Only by working hard can we achieve our goals.” 的意思是？', '只有努力工作才能实现目标', ['只要努力工作就能实现目标', '努力工作的人才能定目标', '我们为了实现目标而工作']),
+    hq('english', '“It is the people who make history.” 的意思是？', '是人民创造历史', ['人民书写历史书', '历史造就人民', '人民研究历史']),
+    hq('english', '“Not only did he finish the task, but he also helped others.” 的意思是？', '他不仅完成了任务，还帮助了别人', ['他完成了任务但没有帮助别人', '他没有完成任务但帮助了别人', '他完成了任务因为别人帮助了他'])
+  );
+  HIGH_BANKS.physics.push(
+    hq('physics', '动量定理的表达式是？', 'Ft = Δp', ['F = ma', 'W = ΔEk', 'p = mv']),
+    hq('physics', '法拉第电磁感应定律的表达式是？', 'E = nΔΦ/Δt', ['E = IR', 'E = BLv', 'E = mc²']),
+    hq('physics', '安培力的表达式是？', 'F = BIL', ['F = qvB', 'F = kq₁q₂/r²', 'F = ma']),
+    hq('physics', '热力学第一定律的表达式是？', 'ΔU = Q + W', ['Q = cmΔt', 'PV = nRT', 'η = W/Q']),
+    hq('physics', '光从空气斜射入水中时，折射角？', '小于入射角', ['大于入射角', '等于入射角', '无法判断']),
+    hq('physics', '简谐运动的回复力方向是？', '始终指向平衡位置', ['始终向外', '与位移同向', '与速度同向']),
+    hq('physics', '原子从高能级跃迁到低能级时？', '放出光子', ['吸收光子', '放出电子', '吸收电子']),
+    hq('physics', '波的干涉条件是？', '两列波频率相同、相位差恒定', ['两列波振幅相同', '两列波频率不同', '两列波方向相同'])
+  );
+  HIGH_BANKS.chemistry.push(
+    hq('chemistry', '放热反应中，ΔH 的符号是？', 'ΔH < 0', ['ΔH > 0', 'ΔH = 0', '无法判断']),
+    hq('chemistry', '勒夏特列原理描述的是？', '平衡移动的方向', ['反应速率', '活化能', '反应热']),
+    hq('chemistry', '原电池中，负极发生？', '氧化反应', ['还原反应', '中和反应', '复分解反应']),
+    hq('chemistry', '电解池中，阳极发生？', '氧化反应', ['还原反应', '中和反应', '置换反应']),
+    hq('chemistry', '乙烯的官能团是？', '碳碳双键', ['羟基', '羧基', '醛基']),
+    hq('chemistry', '同分异构体是指？', '分子式相同、结构不同', ['分子式不同、结构相同', '分子式相同、结构相同', '分子量相同、性质相同']),
+    hq('chemistry', '同周期主族元素从左到右，电负性通常？', '逐渐增大', ['逐渐减小', '不变', '先增后减']),
+    hq('chemistry', '化学平衡常数 K 只与什么有关？', '温度', ['浓度', '压强', '催化剂'])
+  );
+  HIGH_BANKS.biology.push(
+    hq('biology', '基因表达包括哪两个过程？', '转录和翻译', ['复制和转录', '翻译和逆转录', '复制和翻译']),
+    hq('biology', '基因突变是指？', 'DNA 分子中碱基对的替换、增添或缺失', ['染色体数目变化', '基因重组', '蛋白质变性']),
+    hq('biology', '人体免疫系统中产生抗体的细胞是？', '浆细胞', ['T 细胞', '吞噬细胞', '红细胞']),
+    hq('biology', '生态系统中能量流动的特点是？', '单向流动、逐级递减', ['循环流动', '逐级递增', '双向流动']),
+    hq('biology', '植物向光性主要与哪种激素有关？', '生长素', ['赤霉素', '细胞分裂素', '脱落酸']),
+    hq('biology', '酵母菌酒精发酵的场所是？', '细胞质基质', ['线粒体', '叶绿体', '细胞核']),
+    hq('biology', '基因工程中常用的运载体是？', '质粒', ['核糖体', '线粒体', '叶绿体']),
+    hq('biology', '突触前膜释放神经递质的方式是？', '胞吐', ['自由扩散', '主动运输', '胞吞'])
+  );
+  HIGH_BANKS.politics.push(
+    hq('politics', '我国社会主义基本经济制度不包括？', '按需分配', ['公有制为主体', '多种所有制经济共同发展', '按劳分配为主体']),
+    hq('politics', '新发展理念的核心是？', '以人民为中心', ['以经济为中心', '以速度为一切', '以出口为导向']),
+    hq('politics', '全过程人民民主的本质是？', '人民当家作主', ['少数人当家作主', '资本当家作主', '精英治国']),
+    hq('politics', '文化传承和发展的根本途径是？', '社会实践', ['继承传统', '推陈出新', '面向世界']),
+    hq('politics', '矛盾的特殊性要求我们？', '具体问题具体分析', ['一分为二', '普遍联系', '抓住主流']),
+    hq('politics', '实践是检验真理的唯一标准，因为实践具有？', '直接现实性', ['客观性', '社会历史性', '主观能动性']),
+    hq('politics', '国际关系的基本形式是？', '竞争、合作与冲突', ['和平与发展', '战争与和平', '独立与自主']),
+    hq('politics', '全面依法治国的总目标是？', '建设中国特色社会主义法治体系、建设社会主义法治国家', ['有法可依', '依法治国', '司法公正'])
+  );
+  HIGH_BANKS.history.push(
+    hq('history', '新航路开辟开始于哪一世纪？', '15 世纪', ['14 世纪', '16 世纪', '17 世纪']),
+    hq('history', '第一次工业革命的标志性发明是？', '蒸汽机', ['电灯', '汽车', '飞机']),
+    hq('history', '俄国十月革命发生于哪一年？', '1917 年', ['1905 年', '1914 年', '1921 年']),
+    hq('history', '冷战开始的标志是？', '杜鲁门主义', ['柏林墙倒塌', '马歇尔计划', '北约成立']),
+    hq('history', '中国近代史的开端是？', '鸦片战争', ['甲午战争', '辛亥革命', '五四运动']),
+    hq('history', '新中国成立的年份是？', '1949 年', ['1919 年', '1921 年', '1978 年']),
+    hq('history', '经济全球化的主要推动力是？', '科技进步和市场经济', ['冷战', '贸易保护', '殖民扩张']),
+    hq('history', '隋唐时期确立的选官制度是？', '科举制', ['察举制', '九品中正制', '世袭制'])
+  );
+  HIGH_BANKS.geography.push(
+    hq('geography', '地球上昼夜交替的原因是？', '地球自转', ['地球公转', '黄赤交角', '太阳运动']),
+    hq('geography', '北半球中纬度地区，夏至日正午太阳高度？', '一年中最大', ['一年中最小', '不变', '为零']),
+    hq('geography', '我国东部季风区夏季盛行？', '东南季风', ['西北季风', '东北季风', '西南季风']),
+    hq('geography', '洋流对沿岸气候的影响是？', '暖流增温增湿，寒流降温减湿', ['都增温', '都降温', '无影响']),
+    hq('geography', '城市化过程中常见的问题是？', '交通拥堵和环境污染', ['人口减少', '农业扩张', '气候变冷']),
+    hq('geography', '我国西北地区主要的生态环境问题是？', '土地荒漠化', ['水土流失', '酸雨', '臭氧空洞']),
+    hq('geography', '地球公转的周期是？', '一年', ['一天', '一月', '一周']),
+    hq('geography', '板块构造学说认为，全球岩石圈分为？', '六大板块', ['四大板块', '八大板块', '十二大板块'])
+  );
+
   function highBankQuestion(item) {
     var label = subjectName(item.subject);
     if (item.multi) return qMulti(label, item.prompt, item.corrects, item.wrongs);
     return qChoice(label, item.prompt, item.correct, item.wrongs);
   }
   function makeHighQuiz(subjects) {
-    var pools = subjects.map(function (id) { return shuffleArr((HIGH_BANKS[id] || []).slice()); });
-    var base = [];
-    pools.forEach(function (p) { if (p.length) base.push(p.shift()); });
-    var rest = [];
-    pools.forEach(function (p) { rest = rest.concat(p); });
-    rest = shuffleArr(rest);
-    var extras = [];
-    if (!base.some(function (b) { return b.multi; })) {
-      for (var mi = 0; mi < rest.length; mi++) {
-        if (rest[mi].multi) { extras.push(rest.splice(mi, 1)[0]); break; }
+    var all = [];
+    subjects.forEach(function (id) {
+      (HIGH_BANKS[id] || []).forEach(function (item) { all.push(highBankQuestion(item)); });
+    });
+    var fresh = all.filter(function (q) { return !isQuizSeen(q.id); });
+    var seen = shuffleArr(all.filter(function (q) { return isQuizSeen(q.id); }));
+    var pool = fresh.length >= 10 ? shuffleArr(fresh) : shuffleArr(fresh).concat(seen);
+    var qs = pool.slice(0, 10);
+    if (!qs.some(function (q) { return q.multi; })) {
+      for (var i = 0; i < pool.length; i++) {
+        if (pool[i].multi && qs.indexOf(pool[i]) < 0) { qs[qs.length - 1] = pool[i]; break; }
       }
     }
-    var guard = 0;
-    while (extras.length < 4 && rest.length && guard++ < 30) extras.push(rest.shift());
-    var all = shuffleArr(base.concat(extras));
-    return all.map(highBankQuestion);
+    return shuffleArr(qs);
   }
   function makeQuizFor(diff, subjects) {
     if (diff === 'elementary') return makeElementaryQuiz();
@@ -5499,6 +6460,7 @@
     var reward = QUIZ_REWARD[quiz.difficulty] || 2;
     quiz.answered = true;
     quiz.lastOk = ok;
+    if (profile.quizSeen && q.id) profile.quizSeen[q.id] = true;
     if (ok) {
       quiz.correct++;
       profile.coins = clamp((profile.coins || 0) + reward, 0, 99999);
@@ -5535,7 +6497,7 @@
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
     text('选择难度', x + 20, y + 27, 20, '#5b4a42', 'left', 'bold');
     drawCoinBadge(x + w - 104, y + 11, 92, 24);
-    text('答题前先选难度，答对才能拿到金币。', x + 20, y + 49, 8.2, '#a37b67', 'left', 'normal');
+    text('做过的题会被记录，题库刷完前不重复。', x + 20, y + 49, 8.2, '#a37b67', 'left', 'normal');
     for (var i = 0; i < QUIZ_DIFFS.length; i++) {
       var d = QUIZ_DIFFS[i];
       var cy = y + 70 + i * 112;
@@ -5723,7 +6685,10 @@
       drawTitle();
     }
     if (phase !== 'confirm') hideNameInput();
-    if (decorateMode) {
+    if (roomListOpen) {
+      hitAreas.length = 0;
+      drawRoomList();
+    } else if (decorateMode) {
       hitAreas.length = 0;
       drawDecorateOverlay();
     } else if (helpOpen) {
@@ -5791,7 +6756,7 @@
         clean: Math.round(s.clean * 10) / 10,
         health: Math.round(s.health * 10) / 10
       },
-      version: '1.3',
+      version: '1.5',
       coins: profile ? profile.coins : 0,
       inventory: profile ? profile.inventory : {},
       furnitureCount: profile && profile.furniture ? Object.keys(profile.furniture).length : 0,
