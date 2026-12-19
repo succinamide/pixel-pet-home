@@ -373,6 +373,9 @@
   var roomBreedMode = false;
   var breedSel = [];
   var roomMsg = null;
+  var wardrobeOpen = false;
+  var wardrobePage = 0;
+  var renameRoomId = null;
   var hitAreas = [];
   var helpOpen = false;
   var shopOpen = false;
@@ -383,6 +386,7 @@
   var shopMsg = null;
   var quiz = null;
   var quizStage = 'difficulty';
+  var challengeSubjectPick = null;
   var quizDifficulty = null;
   var quizSubjectPicks = [];
   var quizPickAt = 0;
@@ -433,7 +437,7 @@
     function syncNameFromInput() {
       var v = nameInput.value.replace(/[\r\n\t]/g, '').slice(0, 8);
       if (nameInput.value !== v) nameInput.value = v;
-      sel.name = v;
+      if (!renameRoomId) sel.name = v;
     }
     nameInput.addEventListener('input', function (e) {
       if (e.isComposing) return;
@@ -442,6 +446,14 @@
     nameInput.addEventListener('compositionend', syncNameFromInput);
     nameInput.addEventListener('blur', function () {
       var v = nameInput.value.trim().slice(0, 8);
+      if (renameRoomId) {
+        if (!v) {
+          var rr = getRoomById(renameRoomId);
+          v = rr ? rr.name : '宝宝';
+        }
+        nameInput.value = v;
+        return;
+      }
       if (!v) v = findBreed(sel.species, sel.breed).petName;
       nameInput.value = v;
       sel.name = v;
@@ -450,11 +462,12 @@
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
-        nameInput.blur();
-        confirmAdoption();
+        if (renameRoomId) confirmRename();
+        else { nameInput.blur(); confirmAdoption(); }
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        nameInput.blur();
+        if (renameRoomId) closeRename();
+        else nameInput.blur();
       }
       e.stopPropagation();
     });
@@ -512,6 +525,9 @@
       furniture: {},
       waste: [],
       quizSeen: {},
+      wardrobe: {},
+      outfit: { clothes: null, cap: null },
+      challengeDone: {},
       rooms: [],
       activeRoom: 0,
       roomKey: 'r1',
@@ -519,7 +535,7 @@
       breeding: null,
       roomOrigin: 'adopt',
       petCreated: Date.now(),
-      version: '1.5',
+      version: '1.7',
       pet: { x: 180, y: defaultPetY(), facing: 'front' }
     };
   }
@@ -529,6 +545,15 @@
     if (SPECIES.indexOf(p.species) < 0) return false;
     if (!findBreed(p.species, p.breed)) return false;
     return true;
+  }
+
+  function normalizeOutfit(o) {
+    var out = { clothes: null, cap: null };
+    if (o && typeof o === 'object') {
+      if (o.clothes && FASHION_BY_ID[o.clothes] && FASHION_BY_ID[o.clothes].type === 'clothes') out.clothes = o.clothes;
+      if (o.cap && FASHION_BY_ID[o.cap] && FASHION_BY_ID[o.cap].type === 'cap') out.cap = o.cap;
+    }
+    return out;
   }
 
   function normalizeProfile(p) {
@@ -547,7 +572,7 @@
     } else {
       p.inventory = { dry: 1, water: 1, ball: 1 };
     }
-    p.version = '1.5';
+    p.version = '1.7';
     p.gender = p.gender === 'female' ? 'female' : 'male';
     if (p.furniture && typeof p.furniture === 'object') {
       var furn = {};
@@ -591,6 +616,25 @@
       p.quizSeen = seen;
     } else {
       p.quizSeen = {};
+    }
+    if (p.wardrobe && typeof p.wardrobe === 'object') {
+      var wardrobe = {};
+      for (var fid2 in p.wardrobe) {
+        if (p.wardrobe[fid2] && FASHION_BY_ID[fid2]) wardrobe[fid2] = true;
+      }
+      p.wardrobe = wardrobe;
+    } else {
+      p.wardrobe = {};
+    }
+    p.outfit = normalizeOutfit(p.outfit);
+    if (p.challengeDone && typeof p.challengeDone === 'object') {
+      var done = {};
+      for (var cid in p.challengeDone) {
+        if (p.challengeDone[cid] && SUBJECT_META.some(function (s) { return s.id === cid; })) done[cid] = true;
+      }
+      p.challengeDone = done;
+    } else {
+      p.challengeDone = {};
     }
     if (p.pet && typeof p.pet === 'object') {
       p.pet = {
@@ -704,6 +748,7 @@
       stats: stats,
       furniture: furn,
       waste: waste,
+      outfit: normalizeOutfit(r.outfit),
       pet: {
         x: clamp(Number(pet.x) || 180, 62, 298),
         y: clamp(Number(pet.y) || defaultPetY(), 300, 820),
@@ -729,6 +774,7 @@
       },
       furniture: JSON.parse(JSON.stringify(p.furniture || {})),
       waste: JSON.parse(JSON.stringify(p.waste || [])),
+      outfit: normalizeOutfit(p.outfit),
       pet: { x: p.pet ? p.pet.x : 180, y: p.pet ? p.pet.y : defaultPetY(), facing: p.pet ? p.pet.facing : 'front' },
       created: p.created || Date.now(),
       petCreated: p.petCreated || p.created || Date.now()
@@ -776,6 +822,7 @@
     profile.stats = { hunger: r.stats.hunger, thirst: r.stats.thirst, mood: r.stats.mood, clean: r.stats.clean, health: r.stats.health };
     profile.furniture = JSON.parse(JSON.stringify(r.furniture || {}));
     profile.waste = JSON.parse(JSON.stringify(r.waste || []));
+    profile.outfit = normalizeOutfit(r.outfit);
     profile.pet = { x: r.pet.x, y: r.pet.y, facing: r.pet.facing };
     resetPetState();
     petState.x = r.pet.x;
@@ -797,6 +844,7 @@
       hunger: profile.stats.hunger, thirst: profile.stats.thirst, mood: profile.stats.mood,
       clean: profile.stats.clean, health: profile.stats.health
     };
+    lastGrowthStage = activeGrowthInfo().stage;
     return true;
   }
 
@@ -852,6 +900,11 @@
     if (!a || !b || a.id === b.id) return;
     if (a.gender === b.gender) {
       roomMsg = { text: '需要一公一母两只异性宠物。', until: t + 2.4 };
+      sfx.nope();
+      return;
+    }
+    if (growthInfoForRoom(a).growing || growthInfoForRoom(b).growing) {
+      roomMsg = { text: '宝宝要先长大成年，才能进行繁殖。', until: t + 2.8 };
       sfx.nope();
       return;
     }
@@ -935,6 +988,93 @@
     sfx.tap();
   }
 
+  function ownedFashionList() {
+    if (!profile || !profile.wardrobe) return [];
+    return FASHION.filter(function (f) { return !!profile.wardrobe[f.id]; });
+  }
+
+  function openWardrobe() {
+    if (!profile) return;
+    wardrobeOpen = true;
+    wardrobePage = 0;
+    sfx.tap();
+  }
+
+  function openBabyRename(id) {
+    var room = getRoomById(id);
+    if (!room || room.origin !== 'baby') return;
+    hideNameInput();
+    renameRoomId = id;
+    if (nameInput) {
+      nameInput.value = room.name;
+      try { nameInput.focus(); } catch (e) { /* ignore */ }
+    }
+    sfx.tap();
+  }
+
+  function closeRename() {
+    hideNameInput();
+    renameRoomId = null;
+    sfx.tap();
+  }
+
+  function confirmRename() {
+    if (!renameRoomId) return;
+    var room = getRoomById(renameRoomId);
+    if (!room) { closeRename(); return; }
+    var v = nameInput ? String(nameInput.value || '').trim().slice(0, 8) : '';
+    if (!v) v = room.name;
+    room.name = v;
+    if (profile.roomKey === room.id) profile.name = v;
+    hideNameInput();
+    renameRoomId = null;
+    roomMsg = { text: '宝宝的新名字：' + v, until: t + 3 };
+    saveNow();
+    sfx.select();
+  }
+
+  function toggleFashion(id) {
+    var def = FASHION_BY_ID[id];
+    if (!def || !profile || !profile.wardrobe[id]) return false;
+    var slot = def.type === 'cap' ? 'cap' : 'clothes';
+    profile.outfit = normalizeOutfit(profile.outfit);
+    if (profile.outfit[slot] === id) {
+      profile.outfit[slot] = null;
+      showBubble('脱下了' + def.name + '。', 2.2);
+    } else {
+      profile.outfit[slot] = id;
+      showBubble('换上了' + def.name + '！', 2.4);
+    }
+    saveNow();
+    sfx.tap();
+    return true;
+  }
+
+  function buyFashion(id) {
+    var def = FASHION_BY_ID[id];
+    if (!def || def.rewardOnly || !profile) return;
+    if (profile.wardrobe[id]) { toggleFashion(id); return; }
+    if (profile.coins < def.price) {
+      shopMsg = { text: '金币不足，' + def.name + '需要 ' + def.price + ' 金币。', until: t + 2, good: false };
+      sfx.nope();
+      return;
+    }
+    profile.coins = clamp(profile.coins - def.price, 0, 99999);
+    profile.wardrobe[id] = true;
+    profile.outfit = normalizeOutfit(profile.outfit);
+    profile.outfit[def.type === 'cap' ? 'cap' : 'clothes'] = id;
+    shopMsg = { text: '买下并穿上了' + def.name + '。', until: t + 2.2, good: true };
+    saveNow();
+    sfx.coin();
+  }
+
+  function clearOutfit() {
+    if (!profile) return;
+    profile.outfit = { clothes: null, cap: null };
+    saveNow();
+    sfx.tap();
+  }
+
   function loadProfile() {
     var raw = null;
     try {
@@ -982,18 +1122,51 @@
     return h + ' 小时' + (m ? ' ' + m + ' 分钟' : '');
   }
 
+  function growthInfoFor(origin, petCreated) {
+    if (origin !== 'baby') {
+      return { ageDays: 99, stage: '成年', progress: 1, scale: 1, growing: false, daysLeft: 0 };
+    }
+    var born = Number(petCreated) || Date.now();
+    var ageDays = Math.max(0, (Date.now() - born) / 86400000);
+    var progress = clamp(ageDays / 7, 0, 1);
+    var stage = ageDays < 2 ? '幼儿' : (ageDays < 4 ? '幼童' : (ageDays < 7 ? '少年' : '成年'));
+    return {
+      ageDays: ageDays,
+      stage: stage,
+      progress: progress,
+      scale: 0.58 + 0.42 * progress,
+      growing: ageDays < 7,
+      daysLeft: Math.max(0, 7 - ageDays)
+    };
+  }
+
+  function growthInfoForRoom(room) {
+    if (!room) return { ageDays: 99, stage: '成年', progress: 1, scale: 1, growing: false, daysLeft: 0 };
+    return growthInfoFor(room.origin, room.petCreated);
+  }
+
+  function activeGrowthInfo() {
+    if (!profile) return { ageDays: 99, stage: '成年', progress: 1, scale: 1, growing: false, daysLeft: 0 };
+    return growthInfoFor(profile.roomOrigin, profile.petCreated);
+  }
+
+  function growthDecayMultiplier() {
+    return activeGrowthInfo().growing ? 2 : 1;
+  }
+
   function decayProfile(seconds) {
     if (!profile || seconds <= 0) return;
     var mins = seconds / 60;
     var s = profile.stats;
-    s.hunger -= mins * R.hungerDecay;
-    s.thirst -= mins * R.thirstDecay;
-    s.mood -= mins * R.moodDecay;
-    s.clean -= mins * R.cleanDecay;
+    var gm = growthDecayMultiplier();
+    s.hunger -= mins * R.hungerDecay * gm;
+    s.thirst -= mins * R.thirstDecay * gm;
+    s.mood -= mins * R.moodDecay * gm;
+    s.clean -= mins * R.cleanDecay * gm;
     // A neglected pet gets a little extra lonely, but never dies.
-    if (s.hunger < 20) s.mood -= mins * 0.08;
-    if (s.thirst < 20) s.mood -= mins * 0.10;
-    if (s.clean < 20) s.mood -= mins * 0.04;
+    if (s.hunger < 20) s.mood -= mins * 0.08 * gm;
+    if (s.thirst < 20) s.mood -= mins * 0.10 * gm;
+    if (s.clean < 20) s.mood -= mins * 0.04 * gm;
     ['hunger', 'thirst', 'mood', 'clean'].forEach(function (k) {
       s[k] = clamp(s[k], 0, 100);
     });
@@ -1025,6 +1198,7 @@
   var floaters = [];
   var press = {};
   var newAdoption = false;
+  var lastGrowthStage = null;
   var petState = {
     x: 180, y: 0, tx: 180, ty: 0,
     facing: 'front', pose: 'stand', mode: 'idle',
@@ -1039,12 +1213,12 @@
     return { minX: 72, maxX: 280, minY: fy + 54, maxY: VH - 158, floorY: fy };
   }
   function defaultPetY() { return VH - 200; }
-  function uiOpen() { return helpOpen || shopOpen || quizOpen || !!inventoryKind || decorateMode || roomListOpen; }
+  function uiOpen() { return helpOpen || shopOpen || quizOpen || !!inventoryKind || decorateMode || roomListOpen || wardrobeOpen || !!renameRoomId; }
   function petGroundY() { return petState.y || defaultPetY(); }
   function petDisplaySize() {
     var b = petBounds();
     var k = clamp((petState.y - b.minY) / Math.max(1, b.maxY - b.minY), 0, 1);
-    return 128 + k * 28;
+    return (128 + k * 28) * activeGrowthInfo().scale;
   }
   function petHeadX() {
     var size = petDisplaySize();
@@ -1425,6 +1599,18 @@
     if (id === 'shop') { openShop(); return; }
     if (id === 'homeDecorate') { openDecorate(null); return; }
     if (id === 'homeRooms') { openRoomList(); return; }
+    if (id === 'homeWardrobe') { openWardrobe(); return; }
+    if (id === 'renameConfirm') { confirmRename(); return; }
+    if (id === 'renameCancel') { closeRename(); return; }
+    if (renameRoomId) return;
+    if (wardrobeOpen) {
+      if (id === 'wardrobeClose') { wardrobeOpen = false; sfx.tap(); return; }
+      if (id === 'wardrobePage') { wardrobePage = Math.max(0, wardrobePage + a.data); sfx.tap(); return; }
+      if (id === 'wardrobeToggle') { toggleFashion(a.data); return; }
+      if (id === 'wardrobeClear') { clearOutfit(); return; }
+      if (id === 'wardrobeShop') { wardrobeOpen = false; openShop(); shopTab = 'fashion'; shopPage = 0; return; }
+      return;
+    }
     if (roomListOpen) {
       if (id === 'roomClose') { roomListOpen = false; roomBreedMode = false; breedSel = []; sfx.tap(); return; }
       if (id === 'roomPage') { roomPage = Math.max(0, roomPage + a.data); sfx.tap(); return; }
@@ -1432,6 +1618,7 @@
         if (!roomBreedMode && a.data != null) { switchRoom(Number(a.data)); roomListOpen = false; sfx.tap(); }
         return;
       }
+      if (id === 'babyRename') { openBabyRename(String(a.data || '')); return; }
       if (id === 'roomBreedToggle') {
         if (profile.breeding) { roomMsg = { text: '已经有一对在繁殖中，先接生或出售。', until: t + 2.5 }; sfx.nope(); return; }
         roomBreedMode = !roomBreedMode;
@@ -1472,6 +1659,7 @@
       if (id === 'buy') { buyItem(a.data); return; }
       if (id === 'buyFurniture') { buyFurniture(a.data); return; }
       if (id === 'buyRoom') { openNewRoomAdoption(); return; }
+      if (id === 'fashionAction') { buyFashion(a.data); return; }
       if (id === 'decorateItem') { openDecorate(a.data); return; }
       if (id === 'shopDecorate') { openDecorate(null); return; }
       if (id === 'shopQuiz') { openQuizSetup(); return; }
@@ -1479,6 +1667,10 @@
     }
     if (quizOpen) {
       if (id === 'quizDiff') { chooseQuizDifficulty(a.data); return; }
+      if (id === 'quizChallenge') { openChallengeSetup(); return; }
+      if (id === 'challengeSubject') { chooseChallengeSubject(a.data); return; }
+      if (id === 'challengeStart') { beginChallengeQuiz(); return; }
+      if (id === 'challengeBack') { openQuizSetup(); return; }
       if (id === 'quizSubject') { toggleQuizSubject(a.data); return; }
       if (id === 'quizHighStart') { beginHighQuiz(); return; }
       if (id === 'quizBackDiff') { quizStage = 'difficulty'; quizDifficulty = null; quizSubjectPicks = []; sfx.tap(); return; }
@@ -1691,6 +1883,7 @@
     quizStage = 'difficulty';
     quizDifficulty = null;
     quizSubjectPicks = [];
+    challengeSubjectPick = null;
     inventoryKind = null;
     decorateMode = false;
     selectedFurniture = null;
@@ -1700,6 +1893,9 @@
     roomBreedMode = false;
     breedSel = [];
     roomMsg = null;
+    wardrobeOpen = false;
+    renameRoomId = null;
+    hideNameInput();
     sfx.tap();
   }
 
@@ -1720,6 +1916,8 @@
     roomBreedMode = false;
     breedSel = [];
     roomMsg = null;
+    wardrobeOpen = false;
+    renameRoomId = null;
     recentIntake = [];
     recentMeds = [];
     nextPoopAt = 26;
@@ -1869,6 +2067,7 @@
       health: profile.stats.health
     };
     phase = 'home';
+    lastGrowthStage = activeGrowthInfo().stage;
     helpOpen = false;
     shopOpen = false;
     roomListOpen = false;
@@ -2012,10 +2211,106 @@
         { name: '雾蓝', main: '#a9c9d8', dark: '#587b8c', light: '#dcecf2' },
         { name: '豆粉', main: '#e7b5be', dark: '#9b5f6b', light: '#f9dde2' }
       ]
+    },
+    {
+      id: 'prize_chinese', name: '墨韵书案', price: 0, w: 72, h: 50,
+      desc: '语文高难挑战专属：一张有墨香的小书案。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'chinese', glyph: '语',
+      colors: [{ name: '墨金', main: '#687b8b', dark: '#3f4f5c', light: '#d9dee3' }]
+    },
+    {
+      id: 'prize_math', name: '几何星盘', price: 0, w: 56, h: 72,
+      desc: '数学高难挑战专属：会旋转的几何星盘。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'math', glyph: '数',
+      colors: [{ name: '金蓝', main: '#4b78a0', dark: '#2f4c69', light: '#f3d58a' }]
+    },
+    {
+      id: 'prize_english', name: '环球书架', price: 0, w: 60, h: 74,
+      desc: '英语高难挑战专属：摆着地球仪的小书架。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'english', glyph: '英',
+      colors: [{ name: '酒红', main: '#bd6574', dark: '#7d3e4a', light: '#f3d5b8' }]
+    },
+    {
+      id: 'prize_physics', name: '牛顿摆', price: 0, w: 60, h: 70,
+      desc: '物理高难挑战专属：桌上牛顿摆。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'physics', glyph: '物',
+      colors: [{ name: '星蓝', main: '#5365a8', dark: '#323f70', light: '#b6d8f5' }]
+    },
+    {
+      id: 'prize_chemistry', name: '实验台', price: 0, w: 62, h: 64,
+      desc: '化学高难挑战专属：试管与烧杯实验台。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'chemistry', glyph: '化',
+      colors: [{ name: '青瓷', main: '#559884', dark: '#2f6357', light: '#f4e39a' }]
+    },
+    {
+      id: 'prize_biology', name: '显微镜', price: 0, w: 54, h: 76,
+      desc: '生物高难挑战专属：闪闪发亮的显微镜。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'biology', glyph: '生',
+      colors: [{ name: '苔绿', main: '#7ca260', dark: '#4b6638', light: '#f0d7a8' }]
+    },
+    {
+      id: 'prize_politics', name: '法典书架', price: 0, w: 58, h: 70,
+      desc: '政治高难挑战专属：摆满法典的书架。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'politics', glyph: '政',
+      colors: [{ name: '赭金', main: '#b8785e', dark: '#75493a', light: '#f7e2b7' }]
+    },
+    {
+      id: 'prize_history', name: '古董座钟', price: 0, w: 48, h: 84,
+      desc: '历史高难挑战专属：指针会走的座钟。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'history', glyph: '史',
+      colors: [{ name: '古铜', main: '#927155', dark: '#584130', light: '#efd08c' }]
+    },
+    {
+      id: 'prize_geography', name: '世界地球仪', price: 0, w: 54, h: 72,
+      desc: '地理高难挑战专属：带星空底座的地球仪。', tag: '挑战奖品', rewardOnly: true, rewardSubject: 'geography', glyph: '地',
+      colors: [{ name: '海青', main: '#4f93a2', dark: '#2e5d67', light: '#f0d394' }]
     }
   ];
   var FURNITURE_BY_ID = {};
   FURNITURE.forEach(function (f) { FURNITURE_BY_ID[f.id] = f; });
+
+  var FASHION = [];
+  var FASHION_COLORS = [
+    { id: 'red', name: '红色', color: '#e26464', dark: '#9f3f3f', light: '#f6b3b3' },
+    { id: 'blue', name: '蓝色', color: '#6c9ddf', dark: '#3e63a4', light: '#b8d0f4' },
+    { id: 'purple', name: '紫色', color: '#9f76d3', dark: '#694897', light: '#d8c1f1' },
+    { id: 'yellow', name: '黄色', color: '#efc95e', dark: '#a67e2b', light: '#fbe7a4' },
+    { id: 'green', name: '绿色', color: '#7dbe88', dark: '#487f52', light: '#c3e4c8' },
+    { id: 'pink', name: '粉色', color: '#ed98b1', dark: '#a35871', light: '#f9c8d5' }
+  ];
+  FASHION_COLORS.forEach(function (c) {
+    FASHION.push({
+      id: 'clothes_' + c.id, type: 'clothes', name: c.name + '上衣', color: c.color,
+      dark: c.dark, light: c.light, price: 12, plain: true, desc: '纯色小上衣，可以随时脱下。'
+    });
+    FASHION.push({
+      id: 'cap_' + c.id, type: 'cap', name: c.name + '鸭舌帽', color: c.color,
+      dark: c.dark, light: c.light, price: 8, plain: true, desc: '纯色鸭舌帽，正戴反戴都可爱。'
+    });
+  });
+  var FASHION_REWARDS = [
+    { id: 'prize_clothes_chinese', subject: 'chinese', name: '语文·墨韵长衫', color: '#5b6d7a', dark: '#384652', light: '#d7b46a', glyph: '语', motif: 'ink' },
+    { id: 'prize_clothes_math', subject: 'math', name: '数学·几何卫衣', color: '#3f6c8c', dark: '#29485f', light: '#ffd166', glyph: '数', motif: 'geometry' },
+    { id: 'prize_clothes_english', subject: 'english', name: '英语·环球夹克', color: '#bd5d6d', dark: '#7c3c47', light: '#ffe2b8', glyph: '英', motif: 'letters' },
+    { id: 'prize_clothes_physics', subject: 'physics', name: '物理·星轨外套', color: '#485a98', dark: '#2c3860', light: '#9fd3ff', glyph: '物', motif: 'orbit' },
+    { id: 'prize_clothes_chemistry', subject: 'chemistry', name: '化学·试剂围裙', color: '#4c8d78', dark: '#2e5d4f', light: '#f7e38c', glyph: '化', motif: 'flask' },
+    { id: 'prize_clothes_biology', subject: 'biology', name: '生物·新叶外套', color: '#6b9753', dark: '#456336', light: '#f1d6a8', glyph: '生', motif: 'leaf' },
+    { id: 'prize_clothes_politics', subject: 'politics', name: '政治·法治披肩', color: '#b16e54', dark: '#744638', light: '#f8e1b5', glyph: '政', motif: 'scale' },
+    { id: 'prize_clothes_history', subject: 'history', name: '历史·古卷长袍', color: '#88684e', dark: '#573f2f', light: '#e9c47d', glyph: '史', motif: 'scroll' },
+    { id: 'prize_clothes_geography', subject: 'geography', name: '地理·远行外套', color: '#4b8a99', dark: '#2d5760', light: '#f0d28a', glyph: '地', motif: 'compass' }
+  ];
+  FASHION_REWARDS.forEach(function (r) {
+    FASHION.push({
+      id: r.id, type: 'clothes', subject: r.subject, name: r.name, color: r.color,
+      dark: r.dark, light: r.light, glyph: r.glyph, motif: r.motif, price: 0, rewardOnly: true,
+      desc: '高难学科挑战专属时装。'
+    });
+  });
+  var FASHION_BY_ID = {};
+  FASHION.forEach(function (f) { FASHION_BY_ID[f.id] = f; });
+  var CHALLENGE_PRIZES = {
+    chinese: { furniture: 'prize_chinese', fashion: 'prize_clothes_chinese' },
+    math: { furniture: 'prize_math', fashion: 'prize_clothes_math' },
+    english: { furniture: 'prize_english', fashion: 'prize_clothes_english' },
+    physics: { furniture: 'prize_physics', fashion: 'prize_clothes_physics' },
+    chemistry: { furniture: 'prize_chemistry', fashion: 'prize_clothes_chemistry' },
+    biology: { furniture: 'prize_biology', fashion: 'prize_clothes_biology' },
+    politics: { furniture: 'prize_politics', fashion: 'prize_clothes_politics' },
+    history: { furniture: 'prize_history', fashion: 'prize_clothes_history' },
+    geography: { furniture: 'prize_geography', fashion: 'prize_clothes_geography' }
+  };
   var CAT_LABEL = { food: '食物', drink: '饮水', toy: '玩具', furniture: '家具', medicine: '药品' };
   var PREF_LABEL = { cat: '猫咪', dog: '狗狗', rabbit: '兔子', hamster: '仓鼠' };
 
@@ -2238,6 +2533,11 @@
   function buyFurniture(id) {
     var def = FURNITURE_BY_ID[id];
     if (!def || !profile) return;
+    if (def.rewardOnly) {
+      shopMsg = { text: '这是高难挑战专属家具。', until: t + 1.8, good: false };
+      sfx.nope();
+      return;
+    }
     if (def.speciesOnly && profile.species !== def.speciesOnly) {
       shopMsg = { text: '这是猫咪专用家具，其他小动物用不了。', until: t + 1.8, good: false };
       sfx.nope();
@@ -2514,6 +2814,14 @@
     if (phase === 'home' && profile && !helpOpen) {
       decayProfile(dt);
       var sHealth = profile.stats;
+      var growthNow = activeGrowthInfo();
+      var growthMul = growthNow.growing ? 2 : 1;
+      if (lastGrowthStage && growthNow.stage !== lastGrowthStage) {
+        if (growthNow.stage === '成年') showBubble('我长大成年啦！以后也要一直陪着你。', 4.2);
+        else showBubble('我长大啦，现在是' + growthNow.stage + '了！', 3.2);
+        addHearts(3);
+      }
+      lastGrowthStage = growthNow.stage;
       var litterN = (profile.furniture && profile.furniture.litter_box) ? (profile.furniture.litter_box.litter || 0) : 0;
       var dirtyLoad = (profile.waste ? profile.waste.length : 0) + litterN * 0.5;
       if (dirtyLoad <= 0 && sHealth.clean > 55 && sHealth.hunger > 25 && sHealth.thirst > 25 && sHealth.health < 100) {
@@ -2523,9 +2831,9 @@
       if (wasteDecayTimer <= 0) {
         wasteDecayTimer = 10;
         if (dirtyLoad > 0) {
-          sHealth.clean = clamp(sHealth.clean - 1.3 * dirtyLoad, 0, 100);
-          sHealth.mood = clamp(sHealth.mood - 0.65 * dirtyLoad, 0, 100);
-          sHealth.health = clamp(sHealth.health - 0.45 * dirtyLoad, 0, 100);
+          sHealth.clean = clamp(sHealth.clean - 1.3 * dirtyLoad * growthMul, 0, 100);
+          sHealth.mood = clamp(sHealth.mood - 0.65 * dirtyLoad * growthMul, 0, 100);
+          sHealth.health = clamp(sHealth.health - 0.45 * dirtyLoad * growthMul, 0, 100);
           if (Math.random() < 0.22) showBubble('家里有点臭…', 2.8);
         }
       }
@@ -3156,6 +3464,184 @@
     return { expr: expr, hop: hop, dip: dip };
   }
 
+  function drawFashionMotif(def, cx, cy, rx, ry, size) {
+    if (!def || !def.motif) return;
+    ctx.save();
+    ctx.strokeStyle = def.light;
+    ctx.fillStyle = def.light;
+    ctx.lineWidth = Math.max(1.2, 0.018 * size);
+    ctx.globalAlpha = 0.82;
+    var m = def.motif;
+    if (m === 'ink') {
+      ctx.strokeStyle = def.dark;
+      ctx.lineWidth = Math.max(1.5, 0.025 * size);
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.7, cy + ry * 0.35);
+      ctx.bezierCurveTo(cx - rx * 0.35, cy + ry * 0.05, cx - rx * 0.2, cy + ry * 0.6, cx + rx * 0.15, cy + ry * 0.35);
+      ctx.bezierCurveTo(cx + rx * 0.42, cy + ry * 0.2, cx + rx * 0.5, cy + ry * 0.62, cx + rx * 0.72, cy + ry * 0.45);
+      ctx.stroke();
+      ell(ctx, cx + rx * 0.55, cy - ry * 0.2, 0.035 * size, 0.028 * size, def.light, null, 0);
+    } else if (m === 'geometry') {
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.5, cy + ry * 0.15);
+      ctx.lineTo(cx - rx * 0.28, cy - ry * 0.3);
+      ctx.lineTo(cx + rx * 0.02, cy + ry * 0.15);
+      ctx.lineTo(cx - rx * 0.24, cy + ry * 0.52);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx + rx * 0.4, cy + ry * 0.18, ry * 0.32, 0, TAU);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx + rx * 0.15, cy + ry * 0.6); ctx.lineTo(cx + rx * 0.65, cy + ry * 0.6);
+      ctx.moveTo(cx + rx * 0.4, cy + ry * 0.42); ctx.lineTo(cx + rx * 0.4, cy + ry * 0.7);
+      ctx.stroke();
+    } else if (m === 'letters') {
+      text('A', cx - rx * 0.45, cy + ry * 0.45, 0.09 * size, def.light, 'center', 'bold');
+      text('B', cx - rx * 0.12, cy + ry * 0.45, 0.075 * size, def.light, 'center', 'bold');
+      text('C', cx + rx * 0.2, cy + ry * 0.45, 0.09 * size, def.light, 'center', 'bold');
+    } else if (m === 'orbit') {
+      ctx.save();
+      ctx.translate(cx, cy + ry * 0.2);
+      ctx.rotate(-0.35);
+      ctx.beginPath(); ctx.ellipse(0, 0, rx * 0.55, ry * 0.22, 0, 0, TAU); ctx.stroke();
+      ctx.rotate(1.1);
+      ctx.beginPath(); ctx.ellipse(0, 0, rx * 0.55, ry * 0.22, 0, 0, TAU); ctx.stroke();
+      ctx.restore();
+      ell(ctx, cx - rx * 0.15, cy + ry * 0.05, 0.04 * size, 0.04 * size, def.light, null, 0);
+      ell(ctx, cx + rx * 0.35, cy + ry * 0.3, 0.025 * size, 0.025 * size, def.light, null, 0);
+    } else if (m === 'flask') {
+      // two little flasks on the hem
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.48, cy + ry * 0.1); ctx.lineTo(cx - rx * 0.38, cy + ry * 0.55);
+      ctx.lineTo(cx - rx * 0.58, cy + ry * 0.55); ctx.closePath(); ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx + rx * 0.3, cy + ry * 0.45, ry * 0.2, 0, TAU); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx + rx * 0.24, cy + ry * 0.28); ctx.lineTo(cx + rx * 0.24, cy + ry * 0.04);
+      ctx.lineTo(cx + rx * 0.4, cy + ry * 0.04); ctx.lineTo(cx + rx * 0.4, cy + ry * 0.28);
+      ctx.stroke();
+      ell(ctx, cx + rx * 0.3, cy + ry * 0.45, 0.025 * size, 0.025 * size, def.light, null, 0);
+    } else if (m === 'leaf') {
+      ell(ctx, cx - rx * 0.38, cy + ry * 0.35, rx * 0.22, ry * 0.18, def.light, def.dark, 0.8);
+      ell(ctx, cx - rx * 0.08, cy + ry * 0.45, rx * 0.2, ry * 0.16, def.light, def.dark, 0.8);
+      ell(ctx, cx + rx * 0.25, cy + ry * 0.38, rx * 0.18, ry * 0.14, def.light, def.dark, 0.8);
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.55, cy + ry * 0.55); ctx.quadraticCurveTo(cx - rx * 0.2, cy + ry * 0.15, cx + rx * 0.45, cy + ry * 0.55);
+      ctx.stroke();
+    } else if (m === 'scale') {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - ry * 0.32); ctx.lineTo(cx, cy + ry * 0.5);
+      ctx.moveTo(cx - rx * 0.45, cy - ry * 0.05); ctx.lineTo(cx + rx * 0.45, cy - ry * 0.05);
+      ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx - rx * 0.4, cy + ry * 0.22, ry * 0.2, 0, Math.PI); ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx + rx * 0.4, cy + ry * 0.22, ry * 0.2, 0, Math.PI); ctx.stroke();
+      ell(ctx, cx, cy - ry * 0.4, 0.035 * size, 0.035 * size, def.light, null, 0);
+    } else if (m === 'scroll') {
+      ctx.strokeStyle = def.light;
+      ctx.beginPath();
+      for (var sl = 0; sl < 3; sl++) {
+        ctx.moveTo(cx - rx * 0.5, cy + ry * (0.05 + sl * 0.2));
+        ctx.quadraticCurveTo(cx, cy + ry * (-0.05 + sl * 0.2), cx + rx * 0.5, cy + ry * (0.05 + sl * 0.2));
+      }
+      ctx.stroke();
+      ell(ctx, cx - rx * 0.52, cy + ry * 0.15, 0.025 * size, 0.05 * size, def.light, null, 0);
+      ell(ctx, cx + rx * 0.52, cy + ry * 0.15, 0.025 * size, 0.05 * size, def.light, null, 0);
+    } else if (m === 'compass') {
+      ctx.beginPath();
+      ctx.arc(cx, cy + ry * 0.3, ry * 0.38, 0, TAU); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - ry * 0.25); ctx.lineTo(cx, cy + ry * 0.85);
+      ctx.moveTo(cx - rx * 0.32, cy + ry * 0.3); ctx.lineTo(cx + rx * 0.32, cy + ry * 0.3);
+      ctx.stroke();
+      poly(ctx, [[cx, cy - ry * 0.1], [cx + rx * 0.1, cy + ry * 0.3], [cx, cy + ry * 0.22], [cx - rx * 0.1, cy + ry * 0.3]], def.light, null, 0);
+      poly(ctx, [[cx, cy + ry * 0.7], [cx + rx * 0.1, cy + ry * 0.3], [cx, cy + ry * 0.38], [cx - rx * 0.1, cy + ry * 0.3]], def.dark, null, 0);
+    }
+    ctx.restore();
+  }
+
+  function drawPetOutfit(px, ground, size, facing, pose) {
+    if (!profile || !profile.outfit) return;
+    var clothesDef = profile.outfit.clothes ? FASHION_BY_ID[profile.outfit.clothes] : null;
+    var capDef = profile.outfit.cap ? FASHION_BY_ID[profile.outfit.cap] : null;
+    if (!clothesDef && !capDef) return;
+    var scale = size / 64;
+    var dy = ground - size * 0.9375;
+    var side = facing === 'left' || facing === 'right';
+    var poseDrop = pose === 'sit' ? 4.5 : (pose === 'lie' ? 9 : 0);
+    var metrics = {
+      cat: { bx: 29, by: 44, brx: 17, bry: 11, hx: 43.5, hy: 32.5 },
+      dog: { bx: 29, by: 44, brx: 17.5, bry: 11, hx: 43.5, hy: 32 },
+      rabbit: { bx: 27, by: 46.5, brx: 15, bry: 10, hx: 43, hy: 35.5 },
+      hamster: { bx: 28, by: 49, brx: 12.5, bry: 9.2, hx: 42, hy: 42 }
+    }[profile.species] || { bx: 29, by: 44, brx: 17, bry: 11, hx: 43.5, hy: 32.5 };
+    var bodyY = dy + (metrics.by + poseDrop) * scale;
+    var bodyX = px + (facing === 'left' ? (32 - metrics.bx) : (metrics.bx - 32)) * scale;
+    var brx = metrics.brx * scale;
+    var bry = metrics.bry * scale * (pose === 'sit' ? 0.9 : (pose === 'lie' ? 0.66 : 1));
+    if (clothesDef) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(bodyX, bodyY, brx * 0.98, bry * 0.98, 0, 0, TAU);
+      ctx.clip();
+      ctx.fillStyle = clothesDef.color;
+      ctx.fillRect(bodyX - brx, bodyY - bry * 1.1, brx * 2, bry * 1.5);
+      ctx.fillStyle = clothesDef.light;
+      ctx.globalAlpha = 0.45;
+      ctx.fillRect(bodyX - brx, bodyY - bry * 1.05, brx * 2, Math.max(2, 0.08 * size));
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = clothesDef.dark;
+      ctx.lineWidth = Math.max(1, 0.018 * size);
+      ctx.beginPath();
+      ctx.moveTo(bodyX - brx, bodyY + bry * 0.4);
+      ctx.quadraticCurveTo(bodyX, bodyY + bry * 0.56, bodyX + brx, bodyY + bry * 0.4);
+      ctx.stroke();
+      ctx.restore();
+      if (clothesDef.rewardOnly && clothesDef.motif) {
+        drawFashionMotif(clothesDef, bodyX - brx * 0.12, bodyY + bry * 0.18, brx, bry, size);
+      }
+      if (clothesDef.rewardOnly && clothesDef.glyph) {
+        var gx = bodyX + brx * 0.16;
+        var gy = bodyY - bry * 0.16;
+        ell(ctx, gx, gy, 0.105 * size, 0.105 * size, clothesDef.light, clothesDef.dark, 1.4);
+        text(clothesDef.glyph, gx, gy + 0.005 * size, 0.11 * size, clothesDef.dark, 'center', 'bold');
+      } else {
+        ctx.save();
+        ctx.fillStyle = clothesDef.dark;
+        ctx.globalAlpha = 0.52;
+        ell(ctx, bodyX + brx * 0.32, bodyY - bry * 0.06, 0.022 * size, 0.022 * size, clothesDef.dark, null, 0);
+        ell(ctx, bodyX + brx * 0.32, bodyY + bry * 0.25, 0.022 * size, 0.022 * size, clothesDef.dark, null, 0);
+        ctx.restore();
+      }
+    }
+    if (capDef) {
+      var dir = facing === 'left' ? -1 : (facing === 'right' ? 1 : 0);
+      var headX = side ? (px + dir * 0.25 * size) : (px + (metrics.hx - 32) / 64 * size);
+      var headY = dy + (metrics.hy + (pose === 'lie' ? 7.5 : (pose === 'sit' ? 2.5 : 0)) + (side ? 1.5 : 0)) * scale;
+      var cw = 0.135 * size;
+      var ch = 0.07 * size;
+      var capY = headY - 0.115 * size;
+      // crown hugs the top of the head
+      ell(ctx, headX, capY, cw, ch, capDef.color, capDef.dark, 2);
+      ell(ctx, headX - cw * 0.18, capY - ch * 0.16, cw * 0.52, ch * 0.46, capDef.light, null, 0);
+      // curved panels
+      ctx.save();
+      ctx.strokeStyle = capDef.dark;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = Math.max(1, 0.012 * size);
+      ctx.beginPath();
+      ctx.moveTo(headX - cw * 0.35, capY - ch * 0.35);
+      ctx.quadraticCurveTo(headX - cw * 0.25, capY + ch * 0.6, headX - cw * 0.45, capY + ch * 0.85);
+      ctx.moveTo(headX + cw * 0.25, capY - ch * 0.45);
+      ctx.quadraticCurveTo(headX + cw * 0.2, capY + ch * 0.55, headX + cw * 0.35, capY + ch * 0.8);
+      ctx.stroke();
+      ctx.restore();
+      // brim sits at the base of the crown, angled forward
+      ell(ctx, headX + dir * 0.075 * size + (side ? 0 : 0.018 * size), headY - 0.045 * size, cw * 0.98, 0.032 * size, capDef.color, capDef.dark, 1.6);
+      ell(ctx, headX, capY - ch * 0.92, 0.02 * size, 0.02 * size, capDef.light, capDef.dark, 0.9);
+    }
+  }
+
   function drawPetDisplay() {
     if (!profile) return;
     var ground = petGroundY();
@@ -3177,6 +3663,7 @@
       facing: petState.facing,
       pose: petState.pose
     });
+    drawPetOutfit(px, ground - o.hop, size, petState.facing, petState.pose);
     // dirt wisps stay near the pet's flank
     if (profile.stats.clean < 30) {
       ctx.save();
@@ -3919,6 +4406,209 @@
     ctx.restore();
   }
 
+  function drawPrizeFurniture(def, f, col) {
+    var x = f.x, y = f.y;
+    var glyph = def.glyph || '奖';
+    ctx.save();
+    if (def.rewardSubject === 'chinese') {
+      // 墨韵书案：矮书案、摊开的卷轴、毛笔和砚台
+      rr(ctx, x - 33, y - 36, 66, 9, 3); ctx.fillStyle = col.light; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.6; ctx.stroke();
+      rr(ctx, x - 28, y - 28, 6, 27, 2); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      rr(ctx, x + 22, y - 28, 6, 27, 2); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      rr(ctx, x - 24, y - 38, 38, 14, 2); ctx.fillStyle = '#f7eddb'; ctx.fill(); ctx.strokeStyle = '#c8b394'; ctx.lineWidth = 1.1; ctx.stroke();
+      for (var cj = 0; cj < 3; cj++) {
+        ctx.beginPath(); ctx.moveTo(x - 19, y - 34 + cj * 3.2); ctx.lineTo(x + 9 - cj * 3, y - 34 + cj * 3.2); ctx.stroke();
+      }
+      // ink brush
+      ctx.strokeStyle = '#6d4c39'; ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(x + 19, y - 41); ctx.lineTo(x + 31, y - 57); ctx.stroke();
+      ell(ctx, x + 17, y - 39, 3.2, 1.8, '#3f3b40', null, 0);
+      // ink stone
+      ell(ctx, x + 16, y - 39, 5.5, 2.2, '#454248', null, 0);
+      ell(ctx, x + 16, y - 40, 3.8, 1.4, '#77737a', null, 0);
+      // scroll roll
+      ell(ctx, x - 31, y - 41, 4, 9, col.light, col.dark, 1);
+      text(glyph, x - 37, y - 14, 7, col.dark, 'center', 'bold');
+    } else if (def.rewardSubject === 'math') {
+      // 几何星盘：底座 + 金色旋转星盘 + 立方体
+      rr(ctx, x - 26, y - 18, 52, 17, 6); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.5; ctx.stroke();
+      rr(ctx, x - 18, y - 26, 36, 8, 3); ctx.fillStyle = col.light; ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, y - 26); ctx.lineTo(x, y - 36); ctx.strokeStyle = col.dark; ctx.lineWidth = 2.4; ctx.stroke();
+      // outer ring and inner orbit
+      ctx.beginPath(); ctx.arc(x, y - 58, 22, 0, TAU); ctx.strokeStyle = col.light; ctx.lineWidth = 2.4; ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y - 58, 15, 0, TAU); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.2; ctx.stroke();
+      ctx.save(); ctx.translate(x, y - 58); ctx.rotate(t * 0.35);
+      ctx.beginPath(); ctx.ellipse(0, 0, 25, 8, 0, 0, TAU); ctx.strokeStyle = col.light; ctx.lineWidth = 1.3; ctx.stroke();
+      ctx.restore();
+      // rotating diamond
+      var mx = x + Math.cos(t * 0.7) * 14, my = y - 58 + Math.sin(t * 0.7) * 5;
+      poly(ctx, [[mx, my - 5], [mx + 5, my], [mx, my + 5], [mx - 5, my]], col.light, col.dark, 1);
+      // small cube
+      ctx.fillStyle = col.main; ctx.strokeStyle = col.dark; ctx.lineWidth = 1.1;
+      rr(ctx, x - 18, y - 47, 11, 11, 2); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x - 15, y - 43); ctx.lineTo(x - 10, y - 43); ctx.moveTo(x - 12.5, y - 46); ctx.lineTo(x - 12.5, y - 38); ctx.stroke();
+      text(glyph, x, y - 8, 7.4, col.light, 'center', 'bold');
+    } else if (def.rewardSubject === 'english') {
+      // 环球书架：书架 + 地球仪
+      rr(ctx, x - 26, y - 58, 52, 57, 4); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.6; ctx.stroke();
+      rr(ctx, x - 21, y - 52, 42, 6, 2); ctx.fillStyle = col.light; ctx.fill();
+      rr(ctx, x - 21, y - 28, 42, 5, 2); ctx.fillStyle = col.light; ctx.fill();
+      // books
+      var bcols = [col.light, '#f7e6c8', '#e6a8a8', '#9fc4d8', '#c8dfb0'];
+      for (var bk = 0; bk < 7; bk++) {
+        ctx.fillStyle = bcols[bk % bcols.length];
+        rr(ctx, x - 19 + bk * 5.2, y - 48 + (bk % 2), 4.2, 15, 1); ctx.fill();
+        ctx.strokeStyle = 'rgba(60,40,30,0.35)'; ctx.lineWidth = 0.7; ctx.stroke();
+      }
+      for (var bk2 = 0; bk2 < 5; bk2++) {
+        ctx.fillStyle = bcols[(bk2 + 2) % bcols.length];
+        rr(ctx, x - 18 + bk2 * 6.2, y - 23, 5, 17, 1); ctx.fill();
+      }
+      // globe on top
+      ell(ctx, x + 4, y - 69, 13, 13, '#9ed2e3', col.dark, 1.4);
+      ell(ctx, x - 1, y - 72, 4.5, 5, '#7fbd8c', null, 0);
+      ell(ctx, x + 8, y - 65, 3.5, 4, '#7fbd8c', null, 0);
+      ctx.beginPath(); ctx.ellipse(x + 4, y - 69, 14, 5, -0.3, 0, TAU); ctx.strokeStyle = col.light; ctx.lineWidth = 1.3; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x + 4, y - 82); ctx.lineTo(x + 4, y - 58); ctx.strokeStyle = col.light; ctx.lineWidth = 1; ctx.stroke();
+      text(glyph, x - 20, y - 34, 6.5, col.dark, 'center', 'bold');
+    } else if (def.rewardSubject === 'physics') {
+      // 牛顿摆：框架 + 五颗小球 + 星轨
+      rr(ctx, x - 27, y - 17, 54, 14, 5); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.strokeStyle = col.dark; ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(x - 24, y - 17); ctx.lineTo(x - 24, y - 46); ctx.lineTo(x + 24, y - 46); ctx.lineTo(x + 24, y - 17); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 1;
+      for (var nb = 0; nb < 5; nb++) {
+        var bx = x - 18 + nb * 9;
+        var swing = nb === 4 ? Math.sin(t * 2.1) * 3.2 + 4 : (nb === 0 ? -4 : 0);
+        ctx.beginPath(); ctx.moveTo(bx, y - 46); ctx.lineTo(bx + swing, y - 27); ctx.strokeStyle = col.light; ctx.lineWidth = 1; ctx.stroke();
+        ell(ctx, bx + swing, y - 25, 5.2, 5.2, col.light, col.dark, 1.2);
+        ell(ctx, bx + swing - 1.4, y - 26.7, 1.7, 1.5, 'rgba(255,255,255,0.6)', null, 0);
+      }
+      // orbit stars
+      for (var st = 0; st < 3; st++) {
+        var sa = t * 0.5 + st * 2.1;
+        ell(ctx, x + Math.cos(sa) * 24, y - 49 + Math.sin(sa) * 7, 1.4, 1.4, col.light, null, 0);
+      }
+      text(glyph, x, y - 9, 9, col.light, 'center', 'bold');
+    } else if (def.rewardSubject === 'chemistry') {
+      // 实验台：试管架、烧瓶、气泡
+      rr(ctx, x - 29, y - 28, 58, 8, 3); ctx.fillStyle = col.light; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.5; ctx.stroke();
+      rr(ctx, x - 25, y - 21, 6, 20, 2); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      rr(ctx, x + 19, y - 21, 6, 20, 2); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      // test tube rack
+      ctx.strokeStyle = col.dark; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(x - 21, y - 58); ctx.lineTo(x - 21, y - 39); ctx.moveTo(x + 3, y - 58); ctx.lineTo(x + 3, y - 39); ctx.stroke();
+      for (var tube = 0; tube < 3; tube++) {
+        var tx = x - 17 + tube * 8;
+        ctx.fillStyle = 'rgba(220,245,250,0.7)'; ctx.strokeStyle = col.dark; ctx.lineWidth = 1;
+        rr(ctx, tx - 2.6, y - 57, 5.2, 20, 2.4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = tube === 0 ? '#f4c66e' : (tube === 1 ? '#9ed8a8' : '#e9a6b5');
+        rr(ctx, tx - 2.2, y - 47 + tube, 4.4, 9, 2); ctx.fill();
+      }
+      // flask
+      poly(ctx, [[x + 18, y - 40], [x + 28, y - 40], [x + 33, y - 26], [x + 13, y - 26]], 'rgba(220,244,250,0.8)', col.dark, 1.1);
+      rr(ctx, x + 19, y - 48, 8, 8, 2); ctx.fillStyle = 'rgba(220,244,250,0.8)'; ctx.fill(); ctx.stroke();
+      ell(ctx, x + 23, y - 32, 6, 4, '#f2b1c4', null, 0);
+      for (var bub = 0; bub < 3; bub++) {
+        var by = y - 55 - ((t * 9 + bub * 9) % 19);
+        ell(ctx, x + 21 + bub * 3, by, 1.8, 1.8, 'rgba(255,255,255,0.8)', null, 0);
+      }
+      text(glyph, x - 4, y - 32, 7, col.dark, 'center', 'bold');
+    } else if (def.rewardSubject === 'biology') {
+      // 显微镜：底座、镜臂、镜筒、载物台、叶片
+      rr(ctx, x - 19, y - 13, 38, 12, 5); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.strokeStyle = col.dark; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(x + 3, y - 13); ctx.quadraticCurveTo(x + 18, y - 35, x + 8, y - 58); ctx.stroke();
+      ctx.strokeStyle = col.light; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x + 3, y - 13); ctx.quadraticCurveTo(x + 18, y - 35, x + 8, y - 58); ctx.stroke();
+      // tube
+      ctx.save(); ctx.translate(x + 5, y - 51); ctx.rotate(0.18);
+      rr(ctx, -6, -12, 12, 34, 3); ctx.fillStyle = col.light; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.2; ctx.stroke();
+      rr(ctx, -3, -20, 6, 10, 2); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      rr(ctx, 0, -2, 9, 3, 1); ctx.fillStyle = '#d5b6a0'; ctx.fill(); ctx.stroke();
+      ctx.restore();
+      // stage
+      rr(ctx, x - 14, y - 38, 32, 4, 2); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      ell(ctx, x - 2, y - 42, 7, 2.5, 'rgba(170,225,180,0.9)', col.dark, 0.8);
+      // leaf
+      ell(ctx, x - 17, y - 23, 5, 8, '#7fbd8c', col.dark, 0.8);
+      ctx.beginPath(); ctx.moveTo(x - 17, y - 29); ctx.lineTo(x - 17, y - 17); ctx.strokeStyle = '#527f5c'; ctx.lineWidth = 0.8; ctx.stroke();
+      text(glyph, x - 26, y - 7, 7, col.light, 'center', 'bold');
+    } else if (def.rewardSubject === 'politics') {
+      // 法典书架 + 正义天平
+      rr(ctx, x - 26, y - 52, 52, 51, 4); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.6; ctx.stroke();
+      for (var sh = 0; sh < 2; sh++) {
+        rr(ctx, x - 20, y - 38 + sh * 21, 40, 5, 2); ctx.fillStyle = col.light; ctx.fill();
+        for (var lb = 0; lb < 4; lb++) {
+          ctx.fillStyle = ['#f2dbb0', '#d88974', '#8fa9bb', '#c7b08a'][(lb + sh) % 4];
+          rr(ctx, x - 18 + lb * 9, y - 50 + sh * 21, 6, 15, 1.5); ctx.fill();
+          ctx.strokeStyle = 'rgba(60,40,30,0.35)'; ctx.lineWidth = 0.7; ctx.stroke();
+        }
+      }
+      // scales
+      ctx.strokeStyle = col.light; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x, y - 52); ctx.lineTo(x, y - 79);
+      ctx.moveTo(x - 20, y - 76); ctx.lineTo(x + 20, y - 76); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x - 20, y - 71, 10, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x + 20, y - 71, 10, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+      ell(ctx, x, y - 82, 3, 3, col.light, null, 0);
+      text(glyph, x + 21, y - 25, 6.5, col.light, 'center', 'bold');
+    } else if (def.rewardSubject === 'history') {
+      // 古董座钟：钟体、表盘、钟摆
+      rr(ctx, x - 15, y - 28, 30, 27, 4); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.6; ctx.stroke();
+      rr(ctx, x - 18, y - 61, 36, 35, 12); ctx.fillStyle = col.main; ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x - 3, y - 61); ctx.lineTo(x, y - 67); ctx.lineTo(x + 3, y - 61); ctx.fillStyle = col.light; ctx.fill(); ctx.stroke();
+      // face
+      ell(ctx, x, y - 44, 12, 12, '#f7ecd8', col.dark, 1.4);
+      ctx.strokeStyle = col.dark; ctx.lineWidth = 1;
+      for (var ct = 0; ct < 12; ct++) {
+        var ca = ct * TAU / 12;
+        ctx.beginPath(); ctx.moveTo(x + Math.cos(ca) * 9, y - 44 + Math.sin(ca) * 9); ctx.lineTo(x + Math.cos(ca) * 10.5, y - 44 + Math.sin(ca) * 10.5); ctx.stroke();
+      }
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(x, y - 44); ctx.lineTo(x + Math.cos(t * 0.05 - 1.2) * 7, y - 44 + Math.sin(t * 0.05 - 1.2) * 7); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, y - 44); ctx.lineTo(x + Math.cos(t * 0.3 + 0.6) * 5, y - 44 + Math.sin(t * 0.3 + 0.6) * 5); ctx.stroke();
+      // pendulum window
+      rr(ctx, x - 8, y - 24, 16, 19, 3); ctx.fillStyle = '#5e4b3c'; ctx.fill(); ctx.strokeStyle = col.light; ctx.lineWidth = 1.1; ctx.stroke();
+      ctx.strokeStyle = col.light; ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.moveTo(x, y - 23); ctx.lineTo(x + Math.sin(t * 2.4) * 5, y - 10); ctx.stroke();
+      ell(ctx, x + Math.sin(t * 2.4) * 5, y - 9, 3.4, 3.4, col.light, col.dark, 1);
+      text(glyph, x - 24, y - 34, 7, col.dark, 'center', 'bold');
+    } else if (def.rewardSubject === 'geography') {
+      // 世界地球仪：球体、大陆、轨道环、星空底座
+      rr(ctx, x - 23, y - 19, 46, 17, 7); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.5; ctx.stroke();
+      // stand
+      ctx.strokeStyle = col.dark; ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(x, y - 19); ctx.lineTo(x, y - 34); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(x, y - 33, 18, 4.5, 0, 0, TAU); ctx.fillStyle = col.light; ctx.fill(); ctx.stroke();
+      // globe
+      ell(ctx, x, y - 53, 23, 23, '#6bb3c8', col.dark, 2);
+      ctx.save(); ctx.beginPath(); ctx.arc(x, y - 53, 23, 0, TAU); ctx.clip();
+      ell(ctx, x - 9, y - 60, 13, 9, '#7fbd8c', null, 0);
+      ell(ctx, x + 9, y - 47, 14, 10, '#8cc98f', null, 0);
+      ell(ctx, x - 6, y - 39, 8, 7, '#6aa878', null, 0);
+      ctx.globalAlpha = 0.4; ctx.strokeStyle = '#e8f5f2'; ctx.lineWidth = 1;
+      for (var gl = -1; gl <= 1; gl++) {
+        ctx.beginPath(); ctx.ellipse(x, y - 53, 23, 23 * (0.35 + gl * 0.3), 0, 0, TAU); ctx.stroke();
+      }
+      ctx.restore();
+      // orbiting ring
+      ctx.save(); ctx.translate(x, y - 53); ctx.rotate(-0.35);
+      ctx.beginPath(); ctx.ellipse(0, 0, 31, 9, 0, 0, TAU); ctx.strokeStyle = col.light; ctx.lineWidth = 1.7; ctx.stroke();
+      ctx.restore();
+      // compass star on base
+      poly(ctx, [[x, y - 15], [x + 4, y - 9], [x + 10, y - 8], [x + 5, y - 4], [x, y + 2], [x - 5, y - 4], [x - 10, y - 8], [x - 4, y - 9]], col.light, col.dark, 0.9);
+      text(glyph, x - 32, y - 28, 6.5, col.dark, 'center', 'bold');
+    } else {
+      // fallback relic
+      rr(ctx, x - 22, y - 26, 44, 25, 6); ctx.fillStyle = col.main; ctx.fill(); ctx.strokeStyle = col.dark; ctx.lineWidth = 1.5; ctx.stroke();
+      ell(ctx, x, y - 44, 15, 15, col.light, col.dark, 1.6);
+      text(glyph, x, y - 43, 13, col.dark, 'center', 'bold');
+    }
+    ctx.restore();
+  }
+
+
   function drawFurnitureItem(def, f, selected) {
     var col = furnitureColor(def, f);
     var x = f.x, y = f.y;
@@ -4114,6 +4804,8 @@
         }
         ctx.restore();
       }
+    } else if (def.rewardOnly) {
+      drawPrizeFurniture(def, f, col);
     }
 
     if (petState.mode === 'scratch' && petState.scratchTarget === def.id) {
@@ -4629,7 +5321,10 @@
     var b = findBreed(profile.species, profile.breed);
     textFit(b.name, nx, 19, Math.max(40, 184 - nx), 9, 7, '#a77968', 'left', 'bold');
     var moodCol = s.mood >= 70 ? '#6b9c7d' : s.mood >= 40 ? '#b5865f' : '#c4626c';
-    text('第' + dayNumber() + '天 · ' + moodLabel(), 16, 34, 8.5, moodCol, 'left', 'bold');
+    var growthHead = activeGrowthInfo();
+    var headerSub = '第' + dayNumber() + '天 · ' + moodLabel();
+    if (profile.roomOrigin === 'baby' && growthHead.growing) headerSub += ' · ' + growthHead.stage;
+    text(headerSub, 16, 34, 8.5, moodCol, 'left', 'bold');
     // coins
     panel(190, 8, 62, 24, 8, '#fff4cf', '#d5aa62', 'rgba(120,80,60,0.10)');
     drawIcon('coin', 201, 20, 14, null);
@@ -4874,6 +5569,18 @@
       panel(86, VH - 180, 68, 24, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.12)');
       text('房间', 120, VH - 168, 8.8, '#7a5a48', 'center', 'bold');
       registerHit('homeRooms', 86, VH - 180, 68, 24);
+      panel(160, VH - 180, 68, 24, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.12)');
+      text('时装', 194, VH - 168, 8.8, '#7a5a48', 'center', 'bold');
+      registerHit('homeWardrobe', 160, VH - 180, 68, 24);
+      var growthChip = activeGrowthInfo();
+      if (profile.roomOrigin === 'baby' && growthChip.growing) {
+        panel(236, VH - 180, 112, 24, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.12)');
+        text(growthChip.stage + ' · 还需' + Math.ceil(growthChip.daysLeft) + '天', 292, VH - 173, 7.4, '#7a5a48', 'center', 'bold');
+        rr(ctx, 246, VH - 167, 92, 4, 2);
+        ctx.fillStyle = '#eadccd'; ctx.fill();
+        rr(ctx, 246, VH - 167, Math.max(4, 92 * growthChip.progress), 4, 2);
+        ctx.fillStyle = '#e9a7b5'; ctx.fill();
+      }
     }
     var hasWaste = (profile.waste && profile.waste.length > 0) || (lb && (lb.litter || 0) > 0);
     if (hasWaste && !decorateMode) {
@@ -4979,7 +5686,7 @@
     ell(ctx, 292, 64, 2, 2, '#b98e72', null, 0);
     text('像素宠物屋', 180, 84, 27, '#5b4a42', 'center', 'bold');
     text('和小小的它，慢慢生活', 180, 116, 10.5, '#a67c68', 'center', 'bold');
-    text('PIXEL PET HOME · v1.5', 180, 134, 7, '#c3a08b', 'center', 'bold');
+    text('PIXEL PET HOME · v1.7', 180, 134, 7, '#c3a08b', 'center', 'bold');
     // pet center
     var ground = VH - 245;
     ctx.globalAlpha = 0.18;
@@ -5241,6 +5948,102 @@
   }
 
   /* --------------------------------------------------------------- help UI */
+  function drawRename() {
+    if (!renameRoomId) return;
+    var room = getRoomById(renameRoomId);
+    if (!room) { closeRename(); return; }
+    overlayBackdrop();
+    var w = 296, h = 196;
+    var x = (VW - w) / 2;
+    var y = clamp((VH - h) / 2, 70, VH - h - 40);
+    panel(x, y, w, h, 16, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    text('给宝宝改名', x + w / 2, y + 30, 18, '#5b4a42', 'center', 'bold');
+    text(room.name + ' · 育婴房 · ' + growthInfoForRoom(room).stage, x + w / 2, y + 52, 8.2, '#a37b67', 'center', 'normal');
+    panel(x + 34, y + 70, w - 68, 48, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('名字', x + 42, y + 95, 9, '#a37b67', 'left', 'bold');
+    rr(ctx, x + 74, y + 77, w - 118, 34, 8);
+    ctx.fillStyle = '#fffdf8'; ctx.fill();
+    ctx.strokeStyle = '#dcc4b2'; ctx.lineWidth = 1.2; ctx.stroke();
+    showNameInput({ x: x + 81, y: y + 81, w: w - 132, h: 26, font: 18 });
+    if (nameInput && document.activeElement !== nameInput) {
+      try { nameInput.focus(); } catch (e) { /* ignore */ }
+    }
+    text('最多 8 个字', x + w / 2, y + 132, 7.5, '#b08a75', 'center', 'normal');
+    panel(x + 28, y + 146, 112, 34, 9, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+    text('保存名字', x + 84, y + 163, 10, '#6d4f34', 'center', 'bold');
+    registerHit('renameConfirm', x + 28, y + 146, 112, 34);
+    panel(x + w - 140, y + 146, 112, 34, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+    text('取消', x + w - 84, y + 163, 10, '#8c6b5a', 'center', 'bold');
+    registerHit('renameCancel', x + w - 140, y + 146, 112, 34);
+  }
+
+  function drawWardrobe() {
+    if (!profile) return;
+    overlayBackdrop();
+    var x = 12, y = 18, w = 336, h = VH - 36;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    text('我的时装', x + 20, y + 31, 18, '#5b4a42', 'left', 'bold');
+    drawCoinBadge(x + w - 158, y + 14, 86, 24);
+    panel(x + w - 46, y + 12, 28, 28, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('×', x + w - 32, y + 26, 14, '#8c6b5a', 'center', 'bold');
+    registerHit('wardrobeClose', x + w - 46, y + 12, 28, 28);
+    text('点卡片给当前房间的宠物穿上或脱下', x + 20, y + 57, 8.2, '#a37b67', 'left', 'normal');
+    var list = ownedFashionList();
+    var perPage = 6;
+    var pages = Math.max(1, Math.ceil(list.length / perPage));
+    if (wardrobePage >= pages) wardrobePage = pages - 1;
+    if (wardrobePage < 0) wardrobePage = 0;
+    var start = wardrobePage * perPage;
+    var visible = list.slice(start, start + perPage);
+    if (!list.length) {
+      text('还没有时装。', x + w / 2, y + 130, 12, '#8c6b5a', 'center', 'bold');
+      text('去商店的「时装」分区挑一件纯色上衣或鸭舌帽吧。', x + w / 2, y + 154, 8.2, '#a37b67', 'center', 'normal');
+      panel(x + w / 2 - 60, y + 190, 120, 38, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+      text('去商店', x + w / 2, y + 209, 10.5, '#6d4f34', 'center', 'bold');
+      registerHit('wardrobeShop', x + w / 2 - 60, y + 190, 120, 38);
+    } else {
+      var cardW = 154, cardH = 86, gap = 8;
+      var gridLeft = x + 12;
+      for (var i = 0; i < visible.length; i++) {
+        var def = visible[i];
+        var col = i % 2, row = Math.floor(i / 2);
+        var cx = gridLeft + col * (cardW + gap);
+        var cy = y + 76 + row * (cardH + gap);
+        var slot = def.type === 'cap' ? 'cap' : 'clothes';
+        var worn = !!(profile.outfit && profile.outfit[slot] === def.id);
+        panel(cx, cy, cardW, cardH, 12, worn ? '#fff1d7' : '#fffaf0', worn ? '#d79a6e' : '#c9a189', 'rgba(90,60,45,0.10)');
+        ell(ctx, cx + 26, cy + 28, 18, 18, '#f7ead9', null, 0);
+        drawFashionIcon(def, cx + 26, cy + 28, 26);
+        if (def.rewardOnly && def.glyph) text(def.glyph, cx + 26, cy + 29.5, 7.6, def.dark, 'center', 'bold');
+        textFit(def.name, cx + 49, cy + 18, cardW - 58, 9.4, 7.2, '#5b4a42', 'left', 'bold');
+        text(def.type === 'cap' ? '鸭舌帽' : '上衣', cx + 49, cy + 38, 7.2, '#b08a75', 'left', 'normal');
+        text(worn ? '已穿上 · 点此脱下' : '点此穿上', cx + 49, cy + 54, 7, worn ? '#b5842f' : '#c27788', 'left', 'bold');
+        registerHit('wardrobeToggle', cx, cy, cardW, cardH, def.id);
+      }
+      if (pages > 1) {
+        text((wardrobePage + 1) + ' / ' + pages, x + w - 92, y + 63, 8.2, '#a37b67', 'center', 'bold');
+        panel(x + w - 70, y + 50, 24, 22, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+        text('‹', x + w - 58, y + 61, 13, '#8c6b5a', 'center', 'bold');
+        registerHit('wardrobePage', x + w - 70, y + 50, 24, 22, -1);
+        panel(x + w - 40, y + 50, 24, 22, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+        text('›', x + w - 28, y + 61, 13, '#8c6b5a', 'center', 'bold');
+        registerHit('wardrobePage', x + w - 40, y + 50, 24, 22, 1);
+      }
+    }
+    var by = y + h - 56;
+    var canClear = profile.outfit && (profile.outfit.clothes || profile.outfit.cap);
+    panel(x + 16, by, 100, 36, 10, canClear ? '#fff7e9' : '#f1e8dc', canClear ? '#c9a189' : '#cdbba9', 'rgba(90,60,45,0.10)');
+    text('全部脱下', x + 66, by + 18, 9, canClear ? '#8c6b5a' : '#a38d7c', 'center', 'bold');
+    if (canClear) registerHit('wardrobeClear', x + 16, by, 100, 36);
+    panel(x + 124, by, 100, 36, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+    text('去商店', x + 174, by + 18, 9.5, '#8c6b5a', 'center', 'bold');
+    registerHit('wardrobeShop', x + 124, by, 100, 36);
+    panel(x + w - 108, by, 92, 36, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+    text('回小屋', x + w - 62, by + 18, 9.5, '#6d4f34', 'center', 'bold');
+    registerHit('wardrobeClose', x + w - 108, by, 92, 36);
+  }
+
+
   function drawRoomList() {
     if (!profile) return;
     syncActiveRoom();
@@ -5294,7 +6097,7 @@
     if (roomPage >= totalPages) roomPage = totalPages - 1;
     if (roomPage < 0) roomPage = 0;
     var pageStart = roomPage * 4;
-    var cardW = 154, cardH = 100, gap = 8;
+    var cardW = 154, cardH = 112, gap = 8;
     var gridLeft = x + 12;
     for (var i = 0; i < 4; i++) {
       var idx = pageStart + i;
@@ -5306,24 +6109,38 @@
       var active = idx === profile.activeRoom;
       var picked = breedSel.indexOf(room.id) >= 0;
       var isBaby = room.origin === 'baby';
+      var gr = growthInfoForRoom(room);
       panel(cx, cy, cardW, cardH, 12, active ? '#fff1d2' : (picked ? '#fff0f4' : (isBaby ? '#f4f8ff' : '#fffaf0')), active ? '#d6a14f' : (picked ? '#d993a7' : '#c9a189'), 'rgba(90,60,45,0.10)');
       // room swatch
       ell(ctx, cx + 20, cy + 23, 10, 10, cfff(room.room), '#c9a189', 1.2);
-      text(isBaby ? '育婴房' : ('房间 ' + (idx + 1)), cx + 36, cy + 17, 7.4, '#b08a75', 'left', 'bold');
-      text(room.name, cx + 36, cy + 35, 13, '#5b4a42', 'left', 'bold');
+      var topLabel = isBaby ? ('育婴房 · ' + gr.stage + (gr.growing ? ' ' + Math.ceil(gr.daysLeft) + '天' : '')) : ('房间 ' + (idx + 1));
+      textFit(topLabel, cx + 36, cy + 17, cardW - 46, 7.0, 6.0, '#b08a75', 'left', 'bold');
+      textFit(room.name, cx + 36, cy + 35, cardW - 60, 13, 9, '#5b4a42', 'left', 'bold');
       var gl = room.gender === 'female' ? '♀' : '♂';
       text(gl, cx + cardW - 16, cy + 35, 12, room.gender === 'female' ? '#d97a95' : '#5f8fb8', 'center', 'bold');
       var rb = findBreed(room.species, room.breed);
       text(rb.name, cx + 12, cy + 55, 8.2, '#a77968', 'left', 'bold');
       text('饱腹 ' + Math.round(room.stats.hunger) + ' · 心情 ' + Math.round(room.stats.mood) + ' · 健康 ' + Math.round(room.stats.health), cx + 12, cy + 74, 6.3, '#a37b67', 'left', 'normal');
+      if (isBaby && gr.growing) {
+        rr(ctx, cx + 12, cy + 84, cardW - 24, 4, 2);
+        ctx.fillStyle = '#dfe9f4'; ctx.fill();
+        rr(ctx, cx + 12, cy + 84, Math.max(4, (cardW - 24) * gr.progress), 4, 2);
+        ctx.fillStyle = '#8fb7dd'; ctx.fill();
+      }
+      var bottomY = cy + cardH - 20;
       if (active && !roomBreedMode) {
-        panel(cx + 12, cy + cardH - 22, 42, 16, 6, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.08)');
-        text('当前', cx + 33, cy + cardH - 14, 7.2, '#6d4f34', 'center', 'bold');
+        panel(cx + 12, bottomY, 42, 16, 6, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.08)');
+        text('当前', cx + 33, bottomY + 8, 7.2, '#6d4f34', 'center', 'bold');
       } else if (picked) {
-        text('已选', cx + 22, cy + cardH - 13, 7.4, '#b06068', 'left', 'bold');
+        text('已选', cx + 22, bottomY + 9, 7.4, '#b06068', 'left', 'bold');
       }
       if (roomBreedMode) registerHit('breedPick', cx, cy, cardW, cardH, room.id);
       else registerHit('roomSwitch', cx, cy, cardW, cardH, idx);
+      if (isBaby && !roomBreedMode) {
+        panel(cx + cardW - 48, bottomY, 38, 16, 6, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+        text('改名', cx + cardW - 29, bottomY + 8, 7.2, '#8c6b5a', 'center', 'bold');
+        registerHit('babyRename', cx + cardW - 48, bottomY, 38, 16, room.id);
+      }
     }
 
     if (totalPages > 1) {
@@ -5665,6 +6482,93 @@
     if (!locked) registerHit(owned ? 'decorateItem' : 'buyFurniture', x + w - bw - 9, y + h - 31, bw, 24, def.id);
   }
 
+  function drawFashionIcon(def, cx, cy, size) {
+    var k = size / 64;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(k, k);
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = def.dark;
+    if (def.type === 'clothes') {
+      ctx.fillStyle = def.color;
+      rr(ctx, -17, -10, 24, 30, 7); ctx.fill(); ctx.stroke();
+      rr(ctx, -28, -12, 13, 18, 5); ctx.fill(); ctx.stroke();
+      rr(ctx, 14, -12, 13, 18, 5); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = def.light;
+      rr(ctx, -8, -10, 9, 5, 2); ctx.fill();
+      if (def.rewardOnly) {
+        ctx.save();
+        ctx.strokeStyle = def.light;
+        ctx.fillStyle = def.light;
+        ctx.lineWidth = 1.5;
+        ctx.globalAlpha = 0.9;
+        if (def.motif === 'geometry') {
+          ctx.beginPath(); ctx.moveTo(-10, 15); ctx.lineTo(-4, 8); ctx.lineTo(2, 15); ctx.lineTo(-4, 22); ctx.closePath(); ctx.stroke();
+        } else if (def.motif === 'orbit') {
+          ctx.beginPath(); ctx.ellipse(-3, 14, 8, 3, -0.4, 0, TAU); ctx.stroke();
+          ctx.beginPath(); ctx.ellipse(-3, 14, 8, 3, 0.8, 0, TAU); ctx.stroke();
+          ell(ctx, -3, 14, 1.5, 1.5, def.light, null, 0);
+        } else if (def.motif === 'flask') {
+          ctx.beginPath(); ctx.moveTo(-8, 10); ctx.lineTo(-12, 21); ctx.lineTo(-4, 21); ctx.closePath(); ctx.stroke();
+          ctx.beginPath(); ctx.arc(1, 18, 3.5, 0, TAU); ctx.stroke();
+        } else if (def.motif === 'leaf') {
+          ell(ctx, -7, 14, 3.5, 2.5, def.light, null, 0);
+          ell(ctx, 0, 18, 3.5, 2.5, def.light, null, 0);
+          ell(ctx, 5, 13, 2.8, 2, def.light, null, 0);
+        } else if (def.motif === 'scale') {
+          ctx.beginPath(); ctx.moveTo(-3, 8); ctx.lineTo(-3, 22); ctx.moveTo(-9, 12); ctx.lineTo(3, 12); ctx.stroke();
+          ctx.beginPath(); ctx.arc(-9, 19, 3, 0, Math.PI); ctx.stroke();
+          ctx.beginPath(); ctx.arc(3, 19, 3, 0, Math.PI); ctx.stroke();
+        } else if (def.motif === 'scroll') {
+          for (var il = 0; il < 3; il++) {
+            ctx.beginPath(); ctx.moveTo(-10, 11 + il * 4); ctx.quadraticCurveTo(-3, 8 + il * 4, 5, 11 + il * 4); ctx.stroke();
+          }
+        } else if (def.motif === 'compass') {
+          ctx.beginPath(); ctx.arc(-3, 14, 7, 0, TAU); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(-3, 6); ctx.lineTo(-3, 22); ctx.moveTo(-10, 14); ctx.lineTo(4, 14); ctx.stroke();
+        } else if (def.motif === 'ink') {
+          ctx.beginPath(); ctx.moveTo(-12, 18); ctx.bezierCurveTo(-8, 10, -4, 22, 0, 14); ctx.bezierCurveTo(3, 9, 5, 18, 8, 14); ctx.stroke();
+        } else {
+          ctx.beginPath(); ctx.moveTo(-10, 16); ctx.lineTo(5, 16); ctx.moveTo(-8, 11); ctx.lineTo(2, 11); ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (def.rewardOnly && def.glyph) {
+        ell(ctx, 2, 2, 7, 7, def.light, def.dark, 1.2);
+      }
+    } else {
+      ctx.fillStyle = def.color;
+      ctx.beginPath(); ctx.arc(0, 0, 20, Math.PI, 0); ctx.closePath(); ctx.fill(); ctx.stroke();
+      rr(ctx, -6, -2, 27, 8, 4); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = def.light;
+      ctx.beginPath(); ctx.arc(0, 0, 11, Math.PI, 0); ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawFashionCard(def, x, y, w, h) {
+    var owned = !!(profile.wardrobe && profile.wardrobe[def.id]);
+    var worn = !!(profile.outfit && profile.outfit[def.type === 'cap' ? 'cap' : 'clothes'] === def.id);
+    panel(x, y, w, h, 12, worn ? '#fff1d7' : (owned ? '#fff7e9' : '#fffaf0'), worn ? '#d79a6e' : '#c9a189', 'rgba(90,60,45,0.12)');
+    ell(ctx, x + 25, y + 27, 19, 19, '#f7ead9', null, 0);
+    drawFashionIcon(def, x + 25, y + 27, 28);
+    if (def.rewardOnly && def.glyph) text(def.glyph, x + 25, y + 28.5, 8, def.dark, 'center', 'bold');
+    textFit(def.name, x + 48, y + 15, w - 82, 11.5, 9, '#5b4a42', 'left', 'bold');
+    text(def.type === 'cap' ? '鸭舌帽' : '上衣', x + w - 10, y + 15, 7.4, '#ad8a74', 'right', 'bold');
+    textFit(def.desc, x + 48, y + 32, w - 56, 7.6, 6.6, '#a37b67', 'left', 'normal');
+    text(worn ? '正在穿着' : (owned ? '已拥有 · 可随时换下' : '纯色时装'), x + 10, y + 53, 7.2, worn ? '#b5842f' : '#b08a75', 'left', 'bold');
+    if (!owned) {
+      drawIcon('coin', x + 17, y + h - 18, 12, null);
+      text(String(def.price), x + 26, y + h - 18, 10, '#8a642f', 'left', 'bold');
+    }
+    var bw = 68;
+    var can = owned || profile.coins >= def.price;
+    panel(x + w - bw - 9, y + h - 31, bw, 24, 7, owned ? (worn ? '#f7d6dd' : '#f6d58d') : (can ? '#f6d58d' : '#eee5db'), can ? '#b88d4e' : '#c9b6a5', 'rgba(90,60,45,0.08)');
+    var label = owned ? (worn ? '脱下' : '穿上') : (can ? '购买' : '金币不足');
+    text(label, x + w - 9 - bw / 2, y + h - 19, 8.5, can ? '#6d4f34' : '#a38d7c', 'center', 'bold');
+    registerHit('fashionAction', x + w - bw - 9, y + h - 31, bw, 24, def.id);
+  }
+
   function drawRoomShopCard(x, y, w, h) {
     var price = roomPrice();
     var can = profile.coins >= price;
@@ -5700,13 +6604,13 @@
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
     text('宠物商店', x + 18, y + 25, 20, '#5b4a42', 'left', 'bold');
     drawCoinBadge(x + w - 108, y + 11, 98, 26);
-    var tabs = [['food', '食物'], ['drink', '饮水'], ['toy', '玩具'], ['furniture', '家具'], ['medicine', '药品'], ['room', '房间']];
+    var tabs = [['food', '食物'], ['drink', '饮水'], ['toy', '玩具'], ['furniture', '家具'], ['medicine', '药品'], ['room', '房间'], ['fashion', '时装']];
     for (var i = 0; i < tabs.length; i++) {
-      var tx = x + 8 + i * 56;
+      var tx = x + 6 + i * 48;
       var sel = shopTab === tabs[i][0];
-      panel(tx, y + 47, 56, 30, 9, sel ? '#f6d58d' : '#fff7e9', sel ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
-      text(tabs[i][1], tx + 28, y + 62, 9.6, sel ? '#6d4f34' : '#9a7863', 'center', 'bold');
-      registerHit('shopTab', tx, y + 47, 56, 30, tabs[i][0]);
+      panel(tx, y + 47, 48, 30, 9, sel ? '#f6d58d' : '#fff7e9', sel ? '#b88d4e' : '#c9a189', 'rgba(90,60,45,0.08)');
+      text(tabs[i][1], tx + 24, y + 62, 8.8, sel ? '#6d4f34' : '#9a7863', 'center', 'bold');
+      registerHit('shopTab', tx, y + 47, 48, 30, tabs[i][0]);
     }
     if (shopTab === 'furniture' && ownedFurnitureList().length) {
       panel(x + 132, y + 17, 100, 24, 7, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.08)');
@@ -5714,7 +6618,8 @@
       registerHit('shopDecorate', x + 132, y + 17, 100, 24);
     }
     var isRoom = shopTab === 'room';
-    var list = isRoom ? [] : (shopTab === 'furniture' ? FURNITURE : itemsOf(shopTab));
+    var isFashion = shopTab === 'fashion';
+    var list = isRoom ? [] : (isFashion ? FASHION.filter(function (f) { return !f.rewardOnly; }) : (shopTab === 'furniture' ? FURNITURE.filter(function (f) { return !f.rewardOnly; }) : itemsOf(shopTab)));
     var perPage = 6;
     var pages = Math.max(1, Math.ceil(list.length / perPage));
     if (shopPage >= pages) shopPage = pages - 1;
@@ -5735,6 +6640,7 @@
       var cx = x + 12 + col * (cardW + gap);
       var cy = gridTop + row * (cardH + gap);
       if (shopTab === 'furniture') drawFurnitureCard(visible[j], cx, cy, cardW, cardH);
+      else if (shopTab === 'fashion') drawFashionCard(visible[j], cx, cy, cardW, cardH);
       else drawShopCard(visible[j], cx, cy, cardW, cardH);
     }
     if (hasPager) {
@@ -5749,9 +6655,11 @@
     if (!shopMsg) {
       var tip = shopTab === 'room'
         ? '新房间可以再领养一只宠物，每个房间有独立状态。'
-        : (shopTab === 'furniture'
-          ? '家具可在不同房间各买一件，同一房间不能重复。'
-          : (shopTab === 'medicine' ? '药品能恢复健康，短时间内吃太多会过量。' : (shopTab === 'food' ? '猫粮、狗粮、兔粮、鼠粮更适合对应的小动物。' : '不同宠物有不同偏好，喂它喜欢的会更开心。')));
+        : (shopTab === 'fashion'
+          ? '时装买下后永久拥有，可以随时穿上或脱下，不同房间的宠物可单独搭配。'
+          : (shopTab === 'furniture'
+            ? '家具可在不同房间各买一件，同一房间不能重复。'
+            : (shopTab === 'medicine' ? '药品能恢复健康，短时间内吃太多会过量。' : (shopTab === 'food' ? '猫粮、狗粮、兔粮、鼠粮更适合对应的小动物。' : '不同宠物有不同偏好，喂它喜欢的会更开心。'))));
       textFit(tip, x + w / 2, y + h - 104, w - 30, 8.2, 7, '#a37b67', 'center', 'normal');
     }
     if (shopMsg) {
@@ -6337,6 +7245,233 @@
     hq('geography', '板块构造学说认为，全球岩石圈分为？', '六大板块', ['四大板块', '八大板块', '十二大板块'])
   );
 
+  var CHALLENGE_BANKS = {
+    chinese: [
+      { prompt: '“长太息以掩涕兮”的下一句是？', correct: '哀民生之多艰', wrongs: ['亦余心之所善兮', '路漫漫其修远兮', '制芰荷以为衣兮'] },
+      { prompt: '“飞湍瀑流争喧豗”的下一句是？', correct: '砯崖转石万壑雷', wrongs: ['猿猱欲度愁攀援', '一夫当关，万夫莫开', '天梯石栈相钩连'] },
+      { prompt: '“江畔何人初见月”的下一句是？', correct: '江月何年初照人', wrongs: ['人生代代无穷已', '不知江月待何人', '白云一片去悠悠'] },
+      { prompt: '“臣无祖母，无以至今日”的下一句是？', correct: '祖母无臣，无以终余年', wrongs: ['外无期功强近之亲', '茕茕孑立，形影相吊', '而刘夙婴疾病'] },
+      { prompt: '“庭有枇杷树”的下一句是？', correct: '吾妻死之年所手植也', wrongs: ['今已亭亭如盖矣', '借书满架，偃仰啸歌', '小鸟时来啄食'] },
+      { prompt: '“后之视今”的下一句是？', correct: '亦犹今之视昔', wrongs: ['仰观宇宙之大', '俯察品类之盛', '所以游目骋怀'] },
+      { prompt: '“木欣欣以向荣”的下一句是？', correct: '泉涓涓而始流', wrongs: ['云无心以出岫', '鸟倦飞而知还', '善万物之得时'] },
+      { prompt: '“纵一苇之所如”的下一句是？', correct: '凌万顷之茫然', wrongs: ['浩浩乎如冯虚御风', '飘飘乎如遗世独立', '击空明兮溯流光'] },
+      { prompt: '“举世混浊而我独清”的下一句是？', correct: '众人皆醉而我独醒', wrongs: ['是以见放', '宁赴常流', '而蒙世俗之尘埃'] },
+      { prompt: '《六国论》的中心论点是？', correct: '六国破灭，非兵不利，战不善，弊在赂秦', wrongs: ['六国互丧，率赂秦耶', '以赂秦之地封天下之谋臣', '苟以天下之大，下而从六国破亡之故事'] },
+      { prompt: '“灭六国者六国也，非秦也”的下一句是？', correct: '族秦者秦也，非天下也', wrongs: ['使秦复爱六国之人', '则递三世可至万世而为君', '秦人不暇自哀'] },
+      { prompt: '《种树郭橐驼传》中，郭橐驼种树的关键是？', correct: '顺木之天，以致其性', wrongs: ['根拳而土易', '旦视而暮抚', '爪其肤以验其生枯'] },
+      { prompt: '《文心雕龙》的作者是？', correct: '刘勰', wrongs: ['钟嵘', '陆机', '曹丕'] },
+      { prompt: '“境界说”出自王国维的哪部作品？', correct: '《人间词话》', wrongs: ['《宋元戏曲史》', '《红楼梦评论》', '《文学小言》'] },
+      { prompt: '接受美学的主要代表人物是？', correct: '姚斯', wrongs: ['艾布拉姆斯', '什克洛夫斯基', '巴赫金'] }
+    ],
+    math: [
+      { prompt: '定积分 ∫₀¹ x² dx 的值是？', correct: '1/3', wrongs: ['1/2', '1', '1/6'] },
+      { prompt: '定积分 ∫₀^π sin x dx 的值是？', correct: '2', wrongs: ['0', '1', 'π'] },
+      { prompt: '极限 lim(x→0) (eˣ−1)/x 等于？', correct: '1', wrongs: ['0', 'e', '∞'] },
+      { prompt: '矩阵 [[1,2],[3,4]] 的行列式是？', correct: '−2', wrongs: ['2', '−1', '4'] },
+      { prompt: '向量 (1,2,2) 的模长是？', correct: '3', wrongs: ['√5', '√6', '9'] },
+      { prompt: '椭圆 x²/25 + y²/16 = 1 的离心率是？', correct: '3/5', wrongs: ['4/5', '5/3', '4/3'] },
+      { prompt: '双曲线 x²/9 − y²/16 = 1 的渐近线是？', correct: 'y = ±4/3 x', wrongs: ['y = ±3/4 x', 'y = ±4x', 'y = ±3x'] },
+      { prompt: '抛物线 y² = 8x 的焦点是？', correct: '(2,0)', wrongs: ['(0,2)', '(4,0)', '(0,4)'] },
+      { prompt: '函数 f(x)=x³−3x 的极小值点是？', correct: 'x=1', wrongs: ['x=−1', 'x=0', 'x=3'] },
+      { prompt: '复数 (1+i)/(1−i) 等于？', correct: 'i', wrongs: ['1', '−i', '−1'] },
+      { prompt: '从 5 个不同元素中任取 2 个，组合数是？', correct: '10', wrongs: ['20', '5', '25'] },
+      { prompt: '等差数列首项 1、公差 2，第 10 项是？', correct: '19', wrongs: ['18', '20', '21'] },
+      { prompt: '等比数列 1,2,4,… 的前 5 项和是？', correct: '31', wrongs: ['30', '32', '16'] },
+      { prompt: '定积分 ∫₀¹ eˣ dx 等于？', correct: 'e−1', wrongs: ['e', 'e+1', '1'] },
+      { prompt: '二项式 (x+1)^5 展开式中 x³ 的系数是？', correct: '10', wrongs: ['5', '20', '15'] }
+    ],
+    english: [
+      { prompt: '“ubiquitous” 的意思是？', correct: '无处不在的', wrongs: ['独一无二的', '难以理解的', '暂时的'] },
+      { prompt: '“pragmatic” 的意思是？', correct: '务实的', wrongs: ['悲观的', '夸张的', '混乱的'] },
+      { prompt: '“ambiguous” 的意思是？', correct: '模棱两可的', wrongs: ['雄心勃勃的', '有感染力的', '不合逻辑的'] },
+      { prompt: '“meticulous” 的意思是？', correct: '一丝不苟的', wrongs: ['漫不经心的', '慷慨大方的', '幽默风趣的'] },
+      { prompt: '“cognitive dissonance” 的意思是？', correct: '认知失调', wrongs: ['认知偏差', '记忆衰退', '语言障碍'] },
+      { prompt: '“utilitarianism” 的意思是？', correct: '功利主义', wrongs: ['实用主义', '理想主义', '存在主义'] },
+      { prompt: '“epistemology” 研究的是？', correct: '知识的本质与来源', wrongs: ['美的本质', '道德规范', '语言结构'] },
+      { prompt: '“Had I known the truth, I ___ you.” 空格处应填？', correct: 'would have told', wrongs: ['would tell', 'will tell', 'had told'] },
+      { prompt: '“Not until he left ___ how much he mattered.”', correct: 'did I realize', wrongs: ['I realized', 'I had realized', 'realized I'] },
+      { prompt: '“It is essential that every student ___ present.”', correct: 'be', wrongs: ['is', 'was', 'will be'] },
+      { prompt: '“The book, ___ cover is red, is mine.”', correct: 'whose', wrongs: ['which', 'that', 'of which'] },
+      { prompt: '“Only by working hard ___ achieve our goals.”', correct: 'can we', wrongs: ['we can', 'we could', 'could we'] },
+      { prompt: '“No sooner had he arrived ___ the meeting began.”', correct: 'than', wrongs: ['when', 'then', 'as'] },
+      { prompt: '《Pride and Prejudice》的作者是？', correct: 'Jane Austen', wrongs: ['Charlotte Brontë', 'Emily Brontë', 'Virginia Woolf'] },
+      { prompt: '“a blessing in disguise” 的意思是？', correct: '因祸得福', wrongs: ['伪装的祝福', '意外的惊喜', '善意的谎言'] }
+    ],
+    physics: [
+      { prompt: '合外力的冲量等于什么？', correct: '动量的变化量', wrongs: ['动能的变化量', '加速度的变化量', '速度的变化量'] },
+      { prompt: '感应电动势与磁通量变化率的关系是？', correct: 'E = nΔΦ/Δt', wrongs: ['E = IR', 'E = BLv', 'E = mc²'] },
+      { prompt: '长为 L 的导线垂直磁场放置，所受安培力为？', correct: 'BIL', wrongs: ['qvB', 'BIL²', 'B/I L'] },
+      { prompt: '运动电荷垂直于磁场方向时，洛伦兹力大小为？', correct: 'qvB', wrongs: ['qE', 'BIL', 'mv²/r'] },
+      { prompt: '热力学第一定律的表达式是？', correct: 'ΔU = Q + W', wrongs: ['Q = cmΔt', 'PV = nRT', 'η = W/Q'] },
+      { prompt: '光电效应方程是？', correct: 'Ek = hν − W₀', wrongs: ['Ek = hν + W₀', 'Ek = h/ν − W₀', 'Ek = W₀ − hν'] },
+      { prompt: '简谐运动的回复力公式是？', correct: 'F = −kx', wrongs: ['F = kx', 'F = −kv', 'F = k/x'] },
+      { prompt: '单摆的周期公式是？', correct: 'T = 2π√(L/g)', wrongs: ['T = 2π√(g/L)', 'T = 2π√(Lg)', 'T = √(L/g)'] },
+      { prompt: '双缝干涉条纹间距公式是？', correct: 'Δx = λL/d', wrongs: ['Δx = λd/L', 'Δx = Ld/λ', 'Δx = λ/(Ld)'] },
+      { prompt: '光从空气射入水中时，入射角与折射角满足？', correct: 'n₁sinθ₁ = n₂sinθ₂', wrongs: ['n₁sinθ₂ = n₂sinθ₁', 'sinθ₁ = sinθ₂', 'n₁cosθ₁ = n₂cosθ₂'] },
+      { prompt: '平行板电容器的决定式是？', correct: 'C = εS/(4πkd)', wrongs: ['C = Q/U', 'C = 4πkS/(εd)', 'C = εd/(4πkS)'] },
+      { prompt: '带电粒子垂直进入匀强磁场做圆周运动，半径是？', correct: 'r = mv/(qB)', wrongs: ['r = qB/(mv)', 'r = mv/(q²B)', 'r = qvB/m'] },
+      { prompt: '质能方程是？', correct: 'E = mc²', wrongs: ['E = mgh', 'E = 1/2mv²', 'E = hν'] },
+      { prompt: '德布罗意波长是？', correct: 'λ = h/p', wrongs: ['λ = hp', 'λ = h/ν', 'λ = c/f'] },
+      { prompt: '理想气体状态方程是？', correct: 'pV = nRT', wrongs: ['pV = nR/T', 'p/V = nRT', 'VT = npR'] }
+    ],
+    chemistry: [
+      { prompt: '放热反应的 ΔH 是？', correct: 'ΔH < 0', wrongs: ['ΔH > 0', 'ΔH = 0', '无法判断'] },
+      { prompt: '化学平衡常数 K 只与什么有关？', correct: '温度', wrongs: ['浓度', '压强', '催化剂'] },
+      { prompt: '勒夏特列原理描述的是？', correct: '平衡移动的方向', wrongs: ['反应速率', '活化能', '反应热'] },
+      { prompt: '原电池中负极发生？', correct: '氧化反应', wrongs: ['还原反应', '中和反应', '复分解反应'] },
+      { prompt: '电解池中阳极发生？', correct: '氧化反应', wrongs: ['还原反应', '中和反应', '置换反应'] },
+      { prompt: '同周期主族元素从左到右，电负性通常？', correct: '逐渐增大', wrongs: ['逐渐减小', '不变', '先增后减'] },
+      { prompt: '乙烯的官能团是？', correct: '碳碳双键', wrongs: ['羟基', '羧基', '醛基'] },
+      { prompt: '苯分子中碳原子的杂化方式是？', correct: 'sp²', wrongs: ['sp', 'sp³', 'sp³d'] },
+      { prompt: '配合物 [Cu(NH₃)₄]²⁺ 的中心离子是？', correct: 'Cu²⁺', wrongs: ['NH₃', 'Cu⁺', 'NH₄⁺'] },
+      { prompt: '甲烷分子的空间构型是？', correct: '正四面体', wrongs: ['平面正方形', '三角平面', '直线形'] },
+      { prompt: '同分异构体是指？', correct: '分子式相同、结构不同', wrongs: ['分子式不同、结构相同', '分子式相同、结构相同', '分子量相同、性质相同'] },
+      { prompt: '熵增原理常用于判断？', correct: '过程的自发性', wrongs: ['反应速率', '平衡常数', '活化能'] },
+      { prompt: '升高温度通常使反应速率？', correct: '增大', wrongs: ['减小', '不变', '先增后减'] },
+      { prompt: '酯化反应属于？', correct: '取代反应', wrongs: ['加成反应', '消去反应', '氧化反应'] },
+      { prompt: '配位键的形成条件是？', correct: '一方提供孤对电子，另一方提供空轨道', wrongs: ['双方各提供一个电子', '两原子电负性相同', '两原子半径相等'] }
+    ],
+    biology: [
+      { prompt: '基因表达包括哪两个过程？', correct: '转录和翻译', wrongs: ['复制和转录', '翻译和逆转录', '复制和翻译'] },
+      { prompt: '基因突变是指？', correct: 'DNA 分子中碱基对的替换、增添或缺失', wrongs: ['染色体数目变化', '基因重组', '蛋白质变性'] },
+      { prompt: '人体免疫系统中产生抗体的细胞是？', correct: '浆细胞', wrongs: ['T 细胞', '吞噬细胞', '红细胞'] },
+      { prompt: '生态系统中能量流动的特点是？', correct: '单向流动、逐级递减', wrongs: ['循环流动', '逐级递增', '双向流动'] },
+      { prompt: '植物向光性主要与哪种激素有关？', correct: '生长素', wrongs: ['赤霉素', '细胞分裂素', '脱落酸'] },
+      { prompt: '酵母菌酒精发酵的场所是？', correct: '细胞质基质', wrongs: ['线粒体', '叶绿体', '细胞核'] },
+      { prompt: '基因工程中常用的运载体是？', correct: '质粒', wrongs: ['核糖体', '线粒体', '叶绿体'] },
+      { prompt: '突触前膜释放神经递质的方式是？', correct: '胞吐', wrongs: ['自由扩散', '主动运输', '胞吞'] },
+      { prompt: '下列属于内环境组成的是？', correct: '血浆、组织液和淋巴', wrongs: ['细胞内液和细胞外液', '消化液和尿液', '血液和淋巴'] },
+      { prompt: '光合作用光反应的场所是？', correct: '类囊体薄膜', wrongs: ['叶绿体基质', '线粒体内膜', '细胞质基质'] },
+      { prompt: '有氧呼吸第三阶段的场所是？', correct: '线粒体内膜', wrongs: ['线粒体基质', '细胞质基质', '类囊体薄膜'] },
+      { prompt: '减数分裂中同源染色体分离发生在？', correct: '减数第一次分裂后期', wrongs: ['减数第一次分裂前期', '减数第二次分裂后期', '有丝分裂后期'] },
+      { prompt: '密码子位于？', correct: 'mRNA 上', wrongs: ['tRNA 上', 'DNA 上', 'rRNA 上'] },
+      { prompt: '促甲状腺激素释放激素由？', correct: '下丘脑分泌', wrongs: ['垂体分泌', '甲状腺分泌', '肾上腺分泌'] },
+      { prompt: '表观遗传的主要机制包括？', correct: 'DNA 甲基化与组蛋白修饰', wrongs: ['基因序列改变', '染色体数目加倍', '密码子替换'] }
+    ],
+    politics: [
+      { prompt: '我国社会主义基本经济制度不包括？', correct: '按需分配', wrongs: ['公有制为主体', '多种所有制经济共同发展', '按劳分配为主体'] },
+      { prompt: '新发展理念的核心是？', correct: '以人民为中心', wrongs: ['以经济为中心', '以速度为一切', '以出口为导向'] },
+      { prompt: '全过程人民民主的本质是？', correct: '人民当家作主', wrongs: ['少数人当家作主', '资本当家作主', '精英治国'] },
+      { prompt: '文化传承和发展的根本途径是？', correct: '社会实践', wrongs: ['继承传统', '推陈出新', '面向世界'] },
+      { prompt: '矛盾的特殊性要求我们？', correct: '具体问题具体分析', wrongs: ['一分为二', '普遍联系', '抓住主流'] },
+      { prompt: '实践是检验真理的唯一标准，因为实践具有？', correct: '直接现实性', wrongs: ['客观性', '社会历史性', '主观能动性'] },
+      { prompt: '国际关系的基本形式是？', correct: '竞争、合作与冲突', wrongs: ['和平与发展', '战争与和平', '独立与自主'] },
+      { prompt: '全面依法治国的总目标是？', correct: '建设中国特色社会主义法治体系、建设社会主义法治国家', wrongs: ['有法可依', '依法治国', '司法公正'] },
+      { prompt: '生产力与生产关系的辩证关系是？', correct: '生产力决定生产关系，生产关系反作用于生产力', wrongs: ['生产关系决定生产力', '二者互不影响', '生产力只反作用于生产关系'] },
+      { prompt: '价值判断和价值选择具有社会历史性，意味着？', correct: '不同历史时期的价值判断和选择可能不同', wrongs: ['价值判断没有客观标准', '价值选择完全由个人喜好决定', '价值判断永远不变'] },
+      { prompt: '社会主义市场经济体制中，市场的作用是？', correct: '在资源配置中起决定性作用', wrongs: ['在资源配置中不起作用', '只调节收入分配', '完全代替政府作用'] },
+      { prompt: '中国特色社会主义最本质的特征是？', correct: '中国共产党领导', wrongs: ['共同富裕', '市场经济', '依法治国'] },
+      { prompt: '人类命运共同体理念主张建设怎样的世界？', correct: '持久和平、普遍安全、共同繁荣、开放包容、清洁美丽', wrongs: ['单边主义、霸权主义', '封闭孤立、零和博弈', '文明冲突、阵营对抗'] },
+      { prompt: '坚定文化自信，就是要？', correct: '坚持中国特色社会主义文化发展道路', wrongs: ['全盘继承传统文化', '全盘照搬外来文化', '只发展文化产业'] },
+      { prompt: '辩证否定观的实质是？', correct: '既肯定又否定，既克服又保留', wrongs: ['全盘肯定', '全盘否定', '简单抛弃'] }
+    ],
+    history: [
+      { prompt: '隋唐时期确立的选官制度是？', correct: '科举制', wrongs: ['察举制', '九品中正制', '世袭制'] },
+      { prompt: '新航路开辟开始于哪一世纪？', correct: '15 世纪', wrongs: ['14 世纪', '16 世纪', '17 世纪'] },
+      { prompt: '第一次工业革命的标志性发明是？', correct: '蒸汽机', wrongs: ['电灯', '汽车', '飞机'] },
+      { prompt: '俄国十月革命发生于哪一年？', correct: '1917 年', wrongs: ['1905 年', '1914 年', '1921 年'] },
+      { prompt: '冷战开始的标志是？', correct: '杜鲁门主义', wrongs: ['柏林墙倒塌', '马歇尔计划', '北约成立'] },
+      { prompt: '中国近代史的开端是？', correct: '鸦片战争', wrongs: ['甲午战争', '辛亥革命', '五四运动'] },
+      { prompt: '新中国成立的年份是？', correct: '1949 年', wrongs: ['1919 年', '1921 年', '1978 年'] },
+      { prompt: '经济全球化的主要推动力是？', correct: '科技进步和市场经济', wrongs: ['冷战', '贸易保护', '殖民扩张'] },
+      { prompt: '商鞅变法发生在哪一时期？', correct: '战国时期', wrongs: ['春秋时期', '秦朝', '西汉'] },
+      { prompt: '洋务运动的口号是？', correct: '自强、求富', wrongs: ['民主、科学', '扶清灭洋', '变法维新'] },
+      { prompt: '辛亥革命爆发于哪一年？', correct: '1911 年', wrongs: ['1910 年', '1912 年', '1919 年'] },
+      { prompt: '五四运动爆发于哪一年？', correct: '1919 年', wrongs: ['1911 年', '1921 年', '1949 年'] },
+      { prompt: '罗斯福新政的核心特点是？', correct: '国家干预经济', wrongs: ['自由放任', '优先发展农业', '废除私有制'] },
+      { prompt: '欧洲联盟正式成立是在哪一年？', correct: '1993 年', wrongs: ['1957 年', '1967 年', '2002 年'] },
+      { prompt: '年鉴学派的重要代表人物是？', correct: '布罗代尔', wrongs: ['兰克', '汤因比', '马克思'] }
+    ],
+    geography: [
+      { prompt: '地球上昼夜交替的原因是？', correct: '地球自转', wrongs: ['地球公转', '黄赤交角', '太阳运动'] },
+      { prompt: '北半球中纬度地区，夏至日正午太阳高度？', correct: '一年中最大', wrongs: ['一年中最小', '不变', '为零'] },
+      { prompt: '我国东部季风区夏季盛行？', correct: '东南季风', wrongs: ['西北季风', '东北季风', '西南季风'] },
+      { prompt: '洋流对沿岸气候的影响是？', correct: '暖流增温增湿，寒流降温减湿', wrongs: ['都增温', '都降温', '无影响'] },
+      { prompt: '城市化过程中常见的问题是？', correct: '交通拥堵和环境污染', wrongs: ['人口减少', '农业扩张', '气候变冷'] },
+      { prompt: '我国西北地区主要的生态环境问题是？', correct: '土地荒漠化', wrongs: ['水土流失', '酸雨', '臭氧空洞'] },
+      { prompt: '板块构造学说认为，全球岩石圈分为？', correct: '六大板块', wrongs: ['四大板块', '八大板块', '十二大板块'] },
+      { prompt: '地转偏向力使北半球水平运动的物体？', correct: '向右偏转', wrongs: ['向左偏转', '不偏转', '向上偏转'] },
+      { prompt: '赤道低气压带形成的主要原因是？', correct: '热力原因', wrongs: ['动力原因', '地形原因', '洋流原因'] },
+      { prompt: '我国南方红壤的改良措施主要是？', correct: '施石灰、补充有机质', wrongs: ['大量引水漫灌', '增施化肥、减少有机肥', '停止耕作'] },
+      { prompt: '季风水田农业的主要特点是？', correct: '小农经营、单产高、商品率低', wrongs: ['大规模机械化、商品率高', '以畜牧业为主', '主要分布在干旱区'] },
+      { prompt: '啤酒厂一般属于哪类工业区位类型？', correct: '市场导向型', wrongs: ['原料导向型', '动力导向型', '劳动力导向型'] },
+      { prompt: '影响人口迁移的主要因素是？', correct: '经济因素', wrongs: ['气候因素', '地形因素', '文化因素'] },
+      { prompt: '生态脆弱区的常见特征是？', correct: '自然环境不稳定、抗干扰能力弱', wrongs: ['生态环境极稳定', '自然资源极丰富', '人口密度极大'] },
+      { prompt: '厄尔尼诺现象发生时，赤道东太平洋海水温度？', correct: '异常升高', wrongs: ['异常降低', '保持不变', '先降后升'] }
+    ]
+  };
+
+
+  var CHALLENGE_EXTRA = {
+    chinese: [
+      { prompt: '《逍遥游》中“水击三千里”的下一句是？', correct: '抟扶摇而上者九万里', wrongs: ['则其负大舟也无力', '而后乃今培风', '适莽苍者三餐而反'] },
+      { prompt: '《谏太宗十思疏》中“载舟覆舟”的下一句是？', correct: '所宜深慎', wrongs: ['诚能见可欲', '将有作', '念高危'] },
+      { prompt: '《师说》中“闻道有先后”的下一句是？', correct: '术业有专攻', wrongs: ['如是而已', '其贤不及孔子', '弟子不必不如师'] },
+      { prompt: '《赤壁赋》中“寄蜉蝣于天地”的下一句是？', correct: '渺沧海之一粟', wrongs: ['羡长江之无穷', '哀吾生之须臾', '挟飞仙以遨游'] },
+      { prompt: '《项脊轩志》的作者是？', correct: '归有光', wrongs: ['方苞', '姚鼐', '张溥'] }
+    ],
+    math: [
+      { prompt: '定积分 ∫₀² x dx 的值是？', correct: '2', wrongs: ['1', '4', '1/2'] },
+      { prompt: '极限 lim(x→∞) (1+1/x)^x 等于？', correct: 'e', wrongs: ['1', '0', '∞'] },
+      { prompt: '矩阵 [[0,1],[1,0]] 的特征值是？', correct: '1 和 −1', wrongs: ['0 和 1', '1 和 1', '−1 和 −1'] },
+      { prompt: '向量 (1,0,0) 与 (0,1,0) 的内积是？', correct: '0', wrongs: ['1', '−1', '2'] },
+      { prompt: '函数 f(x)=sin x 的导数是？', correct: 'cos x', wrongs: ['−cos x', 'sin x', '−sin x'] }
+    ],
+    english: [
+      { prompt: '“albeit” 的意思是？', correct: '尽管', wrongs: ['因为', '除非', '以便'] },
+      { prompt: '“notwithstanding” 的意思是？', correct: '尽管', wrongs: ['因此', '否则', '与此同时'] },
+      { prompt: '“The more you practice, ___ you become.”', correct: 'the better', wrongs: ['better', 'the best', 'the more good'] },
+      { prompt: '“It was not until midnight ___ he came back.”', correct: 'that', wrongs: ['when', 'which', 'before'] },
+      { prompt: '《Hamlet》的作者是？', correct: 'William Shakespeare', wrongs: ['Charles Dickens', 'George Orwell', 'Oscar Wilde'] }
+    ],
+    physics: [
+      { prompt: '光的干涉现象说明光具有？', correct: '波动性', wrongs: ['粒子性', '惯性', '放射性'] },
+      { prompt: '光电效应说明光具有？', correct: '粒子性', wrongs: ['波动性', '惯性', '放射性'] },
+      { prompt: '牛顿第二定律的表达式是？', correct: 'F = ma', wrongs: ['F = mv', 'F = m/a', 'F = ma²'] },
+      { prompt: '万有引力定律的表达式是？', correct: 'F = Gm₁m₂/r²', wrongs: ['F = Gm₁m₂/r', 'F = Gm₁m₂r²', 'F = m₁m₂/(Gr²)'] },
+      { prompt: '电阻定律的表达式是？', correct: 'R = ρL/S', wrongs: ['R = ρS/L', 'R = ρLS', 'R = ρ/(LS)'] }
+    ],
+    chemistry: [
+      { prompt: '阿伏加德罗常数的符号是？', correct: 'Nₐ', wrongs: ['R', 'k', 'M'] },
+      { prompt: '标准状况下气体摩尔体积约为？', correct: '22.4 L/mol', wrongs: ['11.2 L/mol', '24.5 L/mol', '1 L/mol'] },
+      { prompt: 'pH=3 的盐酸中 c(H⁺) 为？', correct: '10⁻³ mol/L', wrongs: ['10³ mol/L', '10⁻¹¹ mol/L', '3 mol/L'] },
+      { prompt: '苯的分子式是？', correct: 'C₆H₆', wrongs: ['C₆H₁₂', 'C₆H₅OH', 'C₂H₆'] },
+      { prompt: '乙醇的官能团是？', correct: '羟基', wrongs: ['羧基', '醛基', '酯基'] }
+    ],
+    biology: [
+      { prompt: 'DNA 双螺旋结构模型的提出者是？', correct: '沃森和克里克', wrongs: ['孟德尔和摩尔根', '达尔文和华莱士', '巴斯德和科赫'] },
+      { prompt: '细胞学说的主要建立者是？', correct: '施莱登和施旺', wrongs: ['沃森和克里克', '达尔文和孟德尔', '哈维和巴斯德'] },
+      { prompt: '三倍体西瓜不育的主要原因是？', correct: '减数分裂时同源染色体联会紊乱', wrongs: ['不能进行有丝分裂', '没有生殖器官', '不能进行光合作用'] },
+      { prompt: '基因分离定律的实质是？', correct: '等位基因随同源染色体的分开而分离', wrongs: ['非等位基因自由组合', '同源染色体联会', '染色体数目减半'] },
+      { prompt: '生态系统的物质循环具有？', correct: '全球性', wrongs: ['单向性', '局部性', '不可重复利用'] }
+    ],
+    politics: [
+      { prompt: '我国的根本政治制度是？', correct: '人民代表大会制度', wrongs: ['民族区域自治制度', '基层群众自治制度', '中国共产党领导的多党合作和政治协商制度'] },
+      { prompt: '新时代我国社会主要矛盾是？', correct: '人民日益增长的美好生活需要和不平衡不充分的发展之间的矛盾', wrongs: ['人民日益增长的物质文化需要同落后的社会生产之间的矛盾', '阶级矛盾', '人口与资源的矛盾'] },
+      { prompt: '经济全球化的重要载体是？', correct: '跨国公司', wrongs: ['国际组织', '主权国家', '世界贸易组织'] },
+      { prompt: '法治与人治的主要区别在于？', correct: '法律是否至上', wrongs: ['是否有法律', '是否有法院', '是否有人遵守法律'] },
+      { prompt: '文化的多样性是人类社会的基本特征，也是？', correct: '世界文化充满活力的重要源泉', wrongs: ['文化冲突的根源', '文化发展的障碍', '文化同质化的前提'] }
+    ],
+    history: [
+      { prompt: '《资治通鉴》的作者是？', correct: '司马光', wrongs: ['司马迁', '班固', '欧阳修'] },
+      { prompt: '秦朝统一六国是在哪一年？', correct: '公元前 221 年', wrongs: ['公元前 230 年', '公元前 202 年', '公元前 256 年'] },
+      { prompt: '《南京条约》签订于哪一年？', correct: '1842 年', wrongs: ['1840 年', '1856 年', '1860 年'] },
+      { prompt: '第一次世界大战爆发于哪一年？', correct: '1914 年', wrongs: ['1911 年', '1918 年', '1939 年'] },
+      { prompt: '联合国正式成立于哪一年？', correct: '1945 年', wrongs: ['1919 年', '1939 年', '1949 年'] }
+    ],
+    geography: [
+      { prompt: '地球自转的角速度约为？', correct: '15°/小时', wrongs: ['1°/小时', '30°/小时', '360°/小时'] },
+      { prompt: '北回归线的纬度约为？', correct: '23°26′N', wrongs: ['23°26′S', '66°34′N', '0°'] },
+      { prompt: '我国面积最大的盆地是？', correct: '塔里木盆地', wrongs: ['准噶尔盆地', '四川盆地', '柴达木盆地'] },
+      { prompt: '长江的发源地是？', correct: '唐古拉山', wrongs: ['昆仑山', '祁连山', '喜马拉雅山'] },
+      { prompt: '人口合理容量是指？', correct: '一个国家或地区最适宜的人口数量', wrongs: ['最多能养活的人口数量', '人口密度的最大值', '城市人口的总量'] }
+    ]
+  };
+  Object.keys(CHALLENGE_EXTRA).forEach(function (k) {
+    if (CHALLENGE_BANKS[k]) CHALLENGE_BANKS[k] = CHALLENGE_BANKS[k].concat(CHALLENGE_EXTRA[k]);
+  });
+
+
   function highBankQuestion(item) {
     var label = subjectName(item.subject);
     if (item.multi) return qMulti(label, item.prompt, item.corrects, item.wrongs);
@@ -6364,6 +7499,103 @@
     return makeHighQuiz(subjects || []);
   }
 
+  function openChallengeSetup() {
+    if (!profile) return;
+    helpOpen = false;
+    shopOpen = false;
+    inventoryKind = null;
+    decorateMode = false;
+    roomListOpen = false;
+    wardrobeOpen = false;
+    quizOpen = true;
+    quizStage = 'challengeSubjects';
+    quizDifficulty = null;
+    quizSubjectPicks = [];
+    challengeSubjectPick = null;
+    quiz = null;
+    sfx.select();
+  }
+
+  function chooseChallengeSubject(id) {
+    if (!profile) return;
+    if (profile.challengeDone && profile.challengeDone[id]) {
+      sfx.nope();
+      return;
+    }
+    challengeSubjectPick = id;
+    sfx.tap();
+  }
+
+  function makeChallengeQuiz(subjectId) {
+    var meta = null;
+    SUBJECT_META.forEach(function (s) { if (s.id === subjectId) meta = s; });
+    var label = meta ? meta.name : '挑战';
+    var all = (CHALLENGE_BANKS[subjectId] || []).map(function (item) {
+      var q = qChoice(label, item.prompt, item.correct, item.wrongs);
+      q.id = 'challenge|' + subjectId + '|' + item.prompt;
+      return q;
+    });
+    var fresh = all.filter(function (q) { return !isQuizSeen(q.id); });
+    var seen = shuffleArr(all.filter(function (q) { return isQuizSeen(q.id); }));
+    return (fresh.length >= 10 ? shuffleArr(fresh) : shuffleArr(fresh).concat(seen)).slice(0, 10);
+  }
+
+  function beginChallengeQuiz() {
+    if (!profile || !challengeSubjectPick) return;
+    if (profile.challengeDone && profile.challengeDone[challengeSubjectPick]) return;
+    quizOpen = true;
+    quizDifficulty = 'challenge';
+    quizStage = 'questions';
+    quiz = {
+      difficulty: 'challenge',
+      challenge: true,
+      challengeSubject: challengeSubjectPick,
+      subjects: [challengeSubjectPick],
+      qs: makeChallengeQuiz(challengeSubjectPick),
+      i: 0,
+      correct: 0,
+      wrong: 0,
+      earned: 0,
+      penalty: 0,
+      chosen: [],
+      answered: false,
+      lastOk: false,
+      feedbackUntil: 0,
+      done: false,
+      challengeFailed: false,
+      challengeAwarded: false
+    };
+    sfx.select();
+  }
+
+  function grantChallengeFurniture(fid) {
+    if (!profile || !FURNITURE_BY_ID[fid]) return false;
+    var inAnyRoom = false;
+    (profile.rooms || []).forEach(function (r) { if (r.furniture && r.furniture[fid]) inAnyRoom = true; });
+    if (inAnyRoom) return false;
+    var pos = furnitureDefaultPos();
+    profile.furniture[fid] = { x: pos.x, y: pos.y, color: 0, wear: 0, litter: 0 };
+    return true;
+  }
+
+  function awardChallenge(subjectId) {
+    if (!profile || !subjectId) return;
+    if (profile.challengeDone && profile.challengeDone[subjectId]) return;
+    var prize = CHALLENGE_PRIZES[subjectId];
+    if (!prize) return;
+    profile.challengeDone = profile.challengeDone || {};
+    profile.challengeDone[subjectId] = true;
+    profile.coins = clamp((profile.coins || 0) + 100, 0, 99999);
+    grantChallengeFurniture(prize.furniture);
+    profile.wardrobe = profile.wardrobe || {};
+    profile.wardrobe[prize.fashion] = true;
+    if (quiz) {
+      quiz.challengeAwarded = true;
+      quiz.earned = 100;
+    }
+    saveNow();
+  }
+
   function openQuizSetup() {
     if (!profile) return;
     helpOpen = false;
@@ -6375,6 +7607,7 @@
     quizStage = 'difficulty';
     quizDifficulty = null;
     quizSubjectPicks = [];
+    challengeSubjectPick = null;
     quiz = null;
     sfx.select();
   }
@@ -6384,6 +7617,7 @@
     quizStage = 'difficulty';
     quizDifficulty = null;
     quizSubjectPicks = [];
+    challengeSubjectPick = null;
     sfx.tap();
   }
   function chooseQuizDifficulty(id) {
@@ -6461,6 +7695,26 @@
     quiz.answered = true;
     quiz.lastOk = ok;
     if (profile.quizSeen && q.id) profile.quizSeen[q.id] = true;
+    if (quiz.challenge) {
+      if (!ok) {
+        quiz.wrong++;
+        quiz.challengeFailed = true;
+        quiz.done = true;
+        sfx.nope();
+        saveNow();
+        return;
+      }
+      quiz.correct++;
+      sfx.coin();
+      if (quiz.i >= quiz.qs.length - 1) {
+        quiz.done = true;
+        awardChallenge(quiz.challengeSubject);
+      } else {
+        quiz.feedbackUntil = t + 0.95;
+      }
+      saveNow();
+      return;
+    }
     if (ok) {
       quiz.correct++;
       profile.coins = clamp((profile.coins || 0) + reward, 0, 99999);
@@ -6481,10 +7735,21 @@
   }
   function quizAgain() {
     if (!quiz) return;
+    if (quiz.challenge) {
+      var sid = quiz.challengeSubject;
+      if (!sid || (profile.challengeDone && profile.challengeDone[sid])) {
+        openChallengeSetup();
+        return;
+      }
+      challengeSubjectPick = sid;
+      beginChallengeQuiz();
+      return;
+    }
     beginQuiz(quiz.difficulty, quiz.subjects);
   }
   function quizChange() {
-    openQuizSetup();
+    if (quiz && quiz.challenge) openChallengeSetup();
+    else openQuizSetup();
   }
   function quizToShop() {
     closeQuiz();
@@ -6510,6 +7775,11 @@
       text(i === 2 ? '挑战' : '开始', x + w - 30, cy + 80, 9, '#8c6b5a', 'right', 'bold');
       registerHit('quizDiff', x + 16, cy, w - 32, 102, d.id);
     }
+    panel(x + 16, y + 432, w - 32, 48, 12, '#fff1f3', '#cf8f9d', 'rgba(90,60,45,0.10)');
+    text('高难学科挑战', x + 30, y + 452, 12, '#8c4f5e', 'left', 'bold');
+    text('10 题全对 · 专属家具/时装 + 100 金币', x + 30, y + 469, 8, '#b06068', 'left', 'normal');
+    text('进入', x + w - 30, y + 456, 9.2, '#8c4f5e', 'right', 'bold');
+    registerHit('quizChallenge', x + 16, y + 432, w - 32, 48);
     var by = y + h - 48;
     panel(x + 60, by, w - 120, 32, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
     text('返回商店', x + w / 2, by + 16, 9.5, '#8c6b5a', 'center', 'bold');
@@ -6551,14 +7821,59 @@
     registerHit('quizBackDiff', x + w - 118, by, 102, 34);
   }
 
+  function drawChallengeSubjects() {
+    overlayBackdrop();
+    var x = 12, y = 22, w = 336, h = VH - 44;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    text('高难学科挑战', x + 20, y + 26, 19, '#5b4a42', 'left', 'bold');
+    drawCoinBadge(x + w - 104, y + 11, 92, 24);
+    text('先选一科 · 10 题全对得专属奖励 · 答错立刻结束', x + 20, y + 49, 8.2, '#a37b67', 'left', 'normal');
+    var gridX = x + 16, gridY = y + 72, cw = 96, ch = 70, gapX = 8, gapY = 8;
+    for (var i = 0; i < SUBJECT_META.length; i++) {
+      var s = SUBJECT_META[i];
+      var col = i % 3, row = Math.floor(i / 3);
+      var sx = gridX + col * (cw + gapX);
+      var sy = gridY + row * (ch + gapY);
+      var done = !!(profile.challengeDone && profile.challengeDone[s.id]);
+      var sel = challengeSubjectPick === s.id;
+      panel(sx, sy, cw, ch, 10, done ? '#eef7ee' : (sel ? '#fff1d6' : '#fffaf0'), done ? '#9db89f' : (sel ? '#d79a6e' : '#c9a189'), 'rgba(90,60,45,0.08)');
+      text(s.name, sx + 12, sy + 22, 13, '#5b4a42', 'left', 'bold');
+      text(done ? '已完成' : s.desc, sx + 12, sy + 41, 7.4, done ? '#568a63' : '#a37b67', 'left', 'normal');
+      text(done ? '奖励已领' : '点击选择', sx + 12, sy + 58, 7, done ? '#8a9c8b' : (sel ? '#b5842f' : '#b08a75'), 'left', 'bold');
+      if (done) {
+        ell(ctx, sx + cw - 16, sy + 15, 8, 8, '#8fb492', null, 0);
+        text('✓', sx + cw - 16, sy + 15, 9, '#fffaf0', 'center', 'bold');
+      } else if (sel) {
+        ell(ctx, sx + cw - 16, sy + 15, 8, 8, '#b88d4e', null, 0);
+        text('✓', sx + cw - 16, sy + 15, 9, '#fffaf0', 'center', 'bold');
+      }
+      registerHit('challengeSubject', sx, sy, cw, ch, s.id);
+    }
+    var allDone = SUBJECT_META.every(function (s) { return profile.challengeDone && profile.challengeDone[s.id]; });
+    if (allDone) text('九个学科全部完成，所有专属奖励都到手啦。', x + w / 2, y + 354, 8.4, '#568a63', 'center', 'bold');
+    var by = y + h - 50;
+    var can = !!challengeSubjectPick && !(profile.challengeDone && profile.challengeDone[challengeSubjectPick]);
+    panel(x + 20, by, w - 150, 34, 9, can ? '#f6d58d' : '#f1e8dc', can ? '#b88d4e' : '#cdbba9', 'rgba(90,60,45,0.08)');
+    var pickMeta = null;
+    SUBJECT_META.forEach(function (s) { if (s.id === challengeSubjectPick) pickMeta = s; });
+    text(can ? '开始 ' + pickMeta.name + ' 挑战' : '先选一个学科', x + 20 + (w - 150) / 2, by + 17, 9.5, can ? '#6d4f34' : '#a38d7c', 'center', 'bold');
+    if (can) registerHit('challengeStart', x + 20, by, w - 150, 34);
+    panel(x + w - 118, by, 102, 34, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
+    text('换难度', x + w - 67, by + 17, 9, '#8c6b5a', 'center', 'bold');
+    registerHit('challengeBack', x + w - 118, by, 102, 34);
+  }
+
   function drawQuizQuestion() {
     var q = quiz.qs[quiz.i];
+    var isChallenge = !!quiz.challenge;
     var x = 12, y = 22, w = 336, h = VH - 44;
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
     drawCoinBadge(x + w - 104, y + 11, 92, 24);
-    text('赚钱小课堂', x + 20, y + 24, 18, '#5b4a42', 'left', 'bold');
+    text(isChallenge ? '高难学科挑战' : '赚钱小课堂', x + 20, y + 24, isChallenge ? 17 : 18, '#5b4a42', 'left', 'bold');
     var diffName = quiz.difficulty === 'high' ? '高中' : quiz.difficulty === 'middle' ? '初中' : '小学';
-    text(diffName + ' · 第 ' + (quiz.i + 1) + ' / 10 题 · 答对 ' + quiz.correct, x + 20, y + 47, 8.8, '#a37b67', 'left', 'bold');
+    var metaName = '';
+    SUBJECT_META.forEach(function (s) { if (s.id === quiz.challengeSubject) metaName = s.name; });
+    text(isChallenge ? (metaName + ' · 第 ' + (quiz.i + 1) + ' / 10 题 · 连续答对 ' + quiz.correct) : (diffName + ' · 第 ' + (quiz.i + 1) + ' / 10 题 · 答对 ' + quiz.correct), x + 20, y + 47, 8.8, isChallenge ? '#b06068' : '#a37b67', 'left', 'bold');
     var pw = w - 40;
     ctx.fillStyle = '#efe3d6';
     rr(ctx, x + 20, y + 57, pw, 7, 4); ctx.fill();
@@ -6589,7 +7904,16 @@
       }
       panel(ox, yy, ow, 48, 10, fill, border, 'rgba(90,60,45,0.08)');
       text('ABCD'[k], ox + 10, yy + 11, 7.5, '#b08a75', 'left', 'bold');
-      textFit(String(q.options[k]), ox + ow / 2, yy + 25, ow - 22, 11.5, 8.3, col, 'center', 'bold');
+      var optStr = String(q.options[k]);
+      if (optStr.length > 13) {
+        var optLines = wrapText(optStr, ow - 16, 8.4, 'bold').slice(0, 3);
+        var optStart = yy + (optLines.length === 1 ? 26 : 18);
+        for (var oli = 0; oli < optLines.length; oli++) {
+          text(optLines[oli], ox + ow / 2, optStart + oli * 10.5, 8.4, col, 'center', 'bold');
+        }
+      } else {
+        textFit(optStr, ox + ow / 2, yy + 25, ow - 22, 11.5, 8.3, col, 'center', 'bold');
+      }
       if (chosen && !quiz.answered) {
         ctx.fillStyle = '#b88d4e';
         ell(ctx, ox + ow - 12, yy + 12, 7, 7, '#b88d4e', null, 0);
@@ -6606,7 +7930,12 @@
     var fy = q.multi ? oy + 158 : oy + 124;
     if (quiz.answered) {
       var reward = QUIZ_REWARD[quiz.difficulty] || 2;
-      if (quiz.lastOk) {
+      if (isChallenge) {
+        if (quiz.lastOk) text('答对！继续挑战下一题', x + w / 2, fy, 10.5, '#4e8a5f', 'center', 'bold');
+        else text('答错，挑战结束', x + w / 2, fy, 10.5, '#b06068', 'center', 'bold');
+        var cl = q.answer.map(function (a) { return 'ABCD'[a]; }).join('、');
+        text('正确答案：' + cl, x + w / 2, fy + 16, 8.5, '#a37b67', 'center', 'normal');
+      } else if (quiz.lastOk) {
         text('答对啦！+' + reward + ' 金币', x + w / 2, fy, 10.5, '#4e8a5f', 'center', 'bold');
       } else if (quiz.difficulty === 'high') {
         text('答错了，扣除 3 金币', x + w / 2, fy, 10.5, '#b06068', 'center', 'bold');
@@ -6616,16 +7945,70 @@
       var letters = q.answer.map(function (a) { return 'ABCD'[a]; }).join('、');
       text('正确答案：' + letters, x + w / 2, fy + 16, 8.5, '#a37b67', 'center', 'normal');
     } else {
-      var hint = quiz.difficulty === 'high' ? '答对 +6 · 答错 -3 金币' : '答对 +' + (QUIZ_REWARD[quiz.difficulty] || 2) + ' 金币';
-      text(hint, x + w / 2, fy, 9, '#b08a75', 'center', 'normal');
+      var hint = isChallenge ? '答错一题立刻结束 · 全对得专属奖励' : (quiz.difficulty === 'high' ? '答对 +6 · 答错 -3 金币' : '答对 +' + (QUIZ_REWARD[quiz.difficulty] || 2) + ' 金币');
+      text(hint, x + w / 2, fy, 9, isChallenge ? '#c27788' : '#b08a75', 'center', 'normal');
       if (q.multi) text('多选题：选好后提交', x + w / 2, fy + 15, 8, '#b08a75', 'center', 'normal');
     }
     panel(x + 20, y + h - 44, w - 40, 28, 8, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.08)');
-    text('先回小屋', x + w / 2, y + h - 30, 9, '#8c6b5a', 'center', 'bold');
+    text(isChallenge ? '放弃挑战，先回小屋' : '先回小屋', x + w / 2, y + h - 30, 9, '#8c6b5a', 'center', 'bold');
     registerHit('closeQuiz', x + 20, y + h - 44, w - 40, 28);
   }
 
+  function drawChallengeSummary() {
+    overlayBackdrop();
+    var x = 12, y = 24, w = 336, h = VH - 48;
+    panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
+    drawCoinBadge(x + w - 104, y + 11, 92, 24);
+    var meta = null;
+    SUBJECT_META.forEach(function (s) { if (s.id === quiz.challengeSubject) meta = s; });
+    var subName = meta ? meta.name : '学科';
+    if (quiz.challengeFailed) {
+      text('挑战失败', x + w / 2, y + 58, 23, '#b06068', 'center', 'bold');
+      text(subName + ' · 答错一题，挑战立刻结束', x + w / 2, y + 88, 9.5, '#a37b67', 'center', 'normal');
+      text('答对 ' + quiz.correct + ' 题', x + w / 2, y + 126, 17, '#8c6b5a', 'center', 'bold');
+      text('没有获得挑战奖励，再试一次吧。', x + w / 2, y + 158, 9, '#b08a75', 'center', 'normal');
+      text('做过的题会记录下来，下次优先出新题。', x + w / 2, y + 182, 8, '#b08a75', 'center', 'normal');
+      var by = y + h - 104;
+      var bw = (w - 56) / 3;
+      panel(x + 16, by, bw, 38, 9, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+      text('重新挑战', x + 16 + bw / 2, by + 19, 8.8, '#6d4f34', 'center', 'bold');
+      registerHit('quizAgain', x + 16, by, bw, 38);
+      panel(x + 24 + bw, by, bw, 38, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+      text('换学科', x + 24 + bw + bw / 2, by + 19, 8.8, '#8c6b5a', 'center', 'bold');
+      registerHit('quizChange', x + 24 + bw, by, bw, 38);
+      panel(x + 32 + bw * 2, by, bw, 38, 9, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+      text('回小屋', x + 32 + bw * 2 + bw / 2, by + 19, 8.8, '#8c6b5a', 'center', 'bold');
+      registerHit('closeQuiz', x + 32 + bw * 2, by, bw, 38);
+      return;
+    }
+    text('挑战成功！', x + w / 2, y + 54, 23, '#4e8a5f', 'center', 'bold');
+    text(subName + ' · 10 题全对', x + w / 2, y + 84, 10.5, '#8c6b5a', 'center', 'bold');
+    text('获得 100 金币', x + w / 2, y + 116, 19, '#b5842f', 'center', 'bold');
+    var prize = CHALLENGE_PRIZES[quiz.challengeSubject];
+    var fdef = prize ? FURNITURE_BY_ID[prize.furniture] : null;
+    var cdef = prize ? FASHION_BY_ID[prize.fashion] : null;
+    panel(x + 24, y + 146, w - 48, 114, 14, '#fff4e3', '#d7b08a', 'rgba(90,60,45,0.10)');
+    text('专属奖品', x + w / 2, y + 166, 10, '#a06d52', 'center', 'bold');
+    if (fdef) {
+      drawIcon('coin', x + 46, y + 198, 16, null);
+      text('家具：' + fdef.name, x + 62, y + 198, 10, '#6d5142', 'left', 'bold');
+    }
+    if (cdef) {
+      drawFashionIcon(cdef, x + 46, y + 232, 22);
+      text('时装：' + cdef.name, x + 62, y + 232, 10, '#6d5142', 'left', 'bold');
+    }
+    text('家具已放进当前房间，时装已加入衣柜。', x + w / 2, y + 280, 8, '#b08a75', 'center', 'normal');
+    var by2 = y + h - 90;
+    panel(x + 20, by2, w - 150, 40, 10, '#f6d58d', '#b88d4e', 'rgba(90,60,45,0.10)');
+    text('挑战其他学科', x + 20 + (w - 150) / 2, by2 + 20, 9.5, '#6d4f34', 'center', 'bold');
+    registerHit('quizChange', x + 20, by2, w - 150, 40);
+    panel(x + w - 118, by2, 102, 40, 10, '#fff7e9', '#c9a189', 'rgba(90,60,45,0.10)');
+    text('回小屋', x + w - 67, by2 + 20, 9.5, '#8c6b5a', 'center', 'bold');
+    registerHit('closeQuiz', x + w - 118, by2, 102, 40);
+  }
+
   function drawQuizSummary() {
+    if (quiz.challenge) { drawChallengeSummary(); return; }
     var x = 12, y = 22, w = 336, h = VH - 44;
     panel(x, y, w, h, 18, '#fffaf0', '#b58d72', 'rgba(40,25,20,0.24)');
     drawCoinBadge(x + w - 104, y + 11, 92, 24);
@@ -6657,6 +8040,7 @@
 
   function drawQuiz() {
     if (quizStage === 'difficulty') { drawQuizDifficulty(); return; }
+    if (quizStage === 'challengeSubjects') { drawChallengeSubjects(); return; }
     if (quizStage === 'subjects') { drawQuizSubjects(); return; }
     if (!quiz) return;
     if (quiz.done) { drawQuizSummary(); return; }
@@ -6684,8 +8068,14 @@
     } else {
       drawTitle();
     }
-    if (phase !== 'confirm') hideNameInput();
-    if (roomListOpen) {
+    if (phase !== 'confirm' && !renameRoomId) hideNameInput();
+    if (renameRoomId) {
+      hitAreas.length = 0;
+      drawRename();
+    } else if (wardrobeOpen) {
+      hitAreas.length = 0;
+      drawWardrobe();
+    } else if (roomListOpen) {
       hitAreas.length = 0;
       drawRoomList();
     } else if (decorateMode) {
@@ -6756,7 +8146,7 @@
         clean: Math.round(s.clean * 10) / 10,
         health: Math.round(s.health * 10) / 10
       },
-      version: '1.5',
+      version: '1.7',
       coins: profile ? profile.coins : 0,
       inventory: profile ? profile.inventory : {},
       furnitureCount: profile && profile.furniture ? Object.keys(profile.furniture).length : 0,
@@ -6847,6 +8237,7 @@
       mood: profile.stats.mood, clean: profile.stats.clean, health: profile.stats.health
     };
     phase = 'home';
+    lastGrowthStage = activeGrowthInfo().stage;
     if (gapSec > 90) {
       awayInfo = { seconds: gapSec };
       toast = { text: '你离开了' + humanGap(gapSec) + '，' + profile.name + '一直乖乖等你…', until: 6.5, kind: 'good' };
